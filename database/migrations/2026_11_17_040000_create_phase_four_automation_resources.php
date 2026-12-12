@@ -18,7 +18,7 @@ return new class extends Migration
             $t->timestamps();
             $t->unique(['tenant_id', 'parent_id', 'name']);
         });
-        Schema::table('automation_workflows', function (Blueprint $t) {
+        Schema::table('-', function (Blueprint $t) {
             $t->unsignedBigInteger('folder_id')->nullable()->after('tenant_id');
             $t->text('internal_notes')->nullable()->after('description');
             $t->foreign('folder_id')->references('id')->on('automation_folders')->nullOnDelete();
