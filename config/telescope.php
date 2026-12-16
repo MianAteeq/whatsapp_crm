@@ -113,6 +113,10 @@ return [
     ],
 
     'ignore_paths' => [
+        'api/v1/social/snapchat/callback',
+        'api/v1/social/tiktok/callback',
+        'api/v1/social/tiktok/confirm',
+        'api/v1/social/tiktok/*/posts',
         'livewire*',
         'nova-api*',
         'pulse*',
@@ -146,7 +150,7 @@ return [
 
         Watchers\ClientRequestWatcher::class => [
             'enabled' => env('TELESCOPE_CLIENT_REQUEST_WATCHER', true),
-            'ignore_hosts' => [],
+            'ignore_hosts' => ['accounts.snapchat.com', 'adsapi.snapchat.com', 'open.tiktokapis.com', 'open-upload.tiktokapis.com'],
         ],
 
         Watchers\CommandWatcher::class => [

@@ -5,6 +5,8 @@ namespace App\Services\Social;
 use App\Models\SocialPost;
 use App\Models\SocialPostTarget;
 use App\Models\SocialPublishLog;
+use App\Models\TikTokBusinessConnection;
+use App\Models\TikTokConnection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Exception;
@@ -92,8 +94,10 @@ class SocialPublishService
             return;
         }
 
-        $account = $target->account;
-        if (!$account || !$account->is_active) {
+        $isTikTok = in_array($target->platform, ['tiktok', 'tiktok_business'], true);
+        $account = $isTikTok ? null : $target->account;
+
+        if (!$isTikTok && (!$account || !$account->is_active)) {
             $errMsg = "Social account is inactive, disconnected, or missing.";
             $target->update([
                 'status' => SocialPostTarget::STATUS_FAILED,
@@ -108,7 +112,7 @@ class SocialPublishService
         $this->logAction($target->tenant_id, $target->post_id, $target->id, 'info', 'publish_attempt', "Initiating {$target->platform} publication");
 
         try {
-            $accessToken = $account->access_token; // Decrypted via model cast
+            $accessToken = $account?->access_token; // Decrypted via model cast
             $platformPostId = null;
             $platformPostUrl = null;
 
@@ -134,6 +138,48 @@ class SocialPublishService
 
                 $platformPostId = $metaRes['id'] ?? null;
                 $platformPostUrl = "https://www.instagram.com"; // Direct URL can be retrieved via permalink
+            } elseif ($target->platform === 'tiktok_business') {
+                $connId = (int) ($target->metadata['tiktok_business_connection_id'] ?? 0);
+                $ttConn = TikTokBusinessConnection::where('tenant_id', $target->tenant_id)
+                    ->where('connection_type', 'accounts_api')
+                    ->find($connId);
+
+                if (!$ttConn || !$ttConn->access_token) {
+                    throw new Exception('TikTok Accounts API connection is missing or requires authorization.');
+                }
+
+                $video = collect($mediaItems)->firstWhere('media_type', 'video');
+                if (!$video || empty($video['url'])) {
+                    throw new Exception('TikTok video publishing requires an attached MP4/MOV/WebM video.');
+                }
+
+                $ttRes = app(TikTokAccountsApiService::class)->publishVideo(
+                    $ttConn,
+                    (string) $video['url'],
+                    (string) ($caption ?? ''),
+                    (array) ($target->post?->options ?? [])
+                );
+                $platformPostId = $ttRes['item_id'] ?? $ttRes['share_id'] ?? null;
+                $platformPostUrl = $ttConn->username ? "https://www.tiktok.com/@{$ttConn->username}" : 'https://www.tiktok.com';
+            } elseif ($target->platform === 'tiktok') {
+                $connId = (int) ($target->metadata['tiktok_connection_id'] ?? 0);
+                $ttConn = TikTokConnection::where('tenant_id', $target->tenant_id)->find($connId);
+                if (!$ttConn || !$ttConn->access_token) {
+                    throw new Exception('TikTok account is disconnected or missing authorization.');
+                }
+
+                $posting = app(TikTokPosting::class);
+                $availability = $posting->availability($ttConn, 'direct');
+                if ($availability !== 'available') {
+                    throw new Exception("TikTok direct publishing is unavailable ({$availability}). Check TikTok app approval and granted scopes.");
+                }
+
+                $video = collect($mediaItems)->firstWhere('media_type', 'video');
+                if (!$video) {
+                    throw new Exception('TikTok publishing requires an attached video.');
+                }
+
+                throw new Exception('Scheduled TikTok Content Posting requires using the TikTok Video Composer (FILE_UPLOAD) with creator privacy verification.');
             } else {
                 throw new Exception("Unsupported platform: {$target->platform}");
             }
@@ -146,8 +192,8 @@ class SocialPublishService
                 'error_message' => null,
             ]);
 
-            // Post automated first comment if configured (e.g. hashtags or follow-up note)
-            if (!empty($firstComment) && !empty($platformPostId)) {
+            // Post automated first comment if configured (Meta platforms only)
+            if (!empty($firstComment) && !empty($platformPostId) && in_array($target->platform, ['facebook', 'instagram'], true)) {
                 try {
                     if ($target->platform === 'instagram') {
                         // Allow Meta edge servers to replicate newly created media container before posting top-level comment

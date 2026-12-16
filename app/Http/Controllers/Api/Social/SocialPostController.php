@@ -7,7 +7,10 @@ use App\Models\SocialAccount;
 use App\Models\SocialPost;
 use App\Models\SocialPostMedia;
 use App\Models\SocialPostTarget;
+use App\Models\TikTokBusinessConnection;
+use App\Models\TikTokConnection;
 use App\Jobs\PublishSocialPostJob;
+use App\Services\Social\SocialPostsService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -16,6 +19,27 @@ use Exception;
 
 class SocialPostController extends Controller
 {
+    public function overview(Request $request, SocialPostsService $postsService): JsonResponse
+    {
+        $validated = $request->validate([
+            'platform' => ['sometimes', 'in:all,tiktok,facebook,instagram'],
+            'account_key' => ['sometimes', 'string', 'max:64'],
+            'status' => ['sometimes', 'in:all,published,draft,scheduled,failed'],
+            'source' => ['sometimes', 'in:all,throbtech,platform_api'],
+            'search' => ['sometimes', 'nullable', 'string', 'max:120'],
+            'date_range' => ['sometimes', 'in:all,7d,30d,90d'],
+            'page' => ['sometimes', 'integer', 'min:1'],
+            'per_page' => ['sometimes', 'integer', 'min:1', 'max:48'],
+        ]);
+
+        return response()->json($postsService->overview((int) $request->user()->tenant_id, $validated));
+    }
+
+    public function refreshOverview(Request $request, SocialPostsService $postsService): JsonResponse
+    {
+        return response()->json($postsService->refresh((int) $request->user()->tenant_id));
+    }
+
     /**
      * List posts with filtering and pagination
      */
@@ -86,7 +110,7 @@ class SocialPostController extends Controller
                   ->orWhereBetween('published_at', [$startDate, $endDate]);
             });
 
-        if ($request->filled('platform') && in_array($request->platform, ['facebook', 'instagram'])) {
+        if ($request->filled('platform') && in_array($request->platform, ['facebook', 'instagram', 'tiktok', 'tiktok_business'])) {
             $platform = $request->platform;
             $query->whereHas('targets', function ($tq) use ($platform) {
                 $tq->where('platform', $platform);
@@ -115,8 +139,12 @@ class SocialPostController extends Controller
 
         $validated = $request->validate([
             'content' => ['nullable', 'string', 'max:5000'],
-            'account_ids' => ['required', 'array', 'min:1'],
+            'account_ids' => ['sometimes', 'array'],
             'account_ids.*' => ['integer'],
+            'tiktok_connection_ids' => ['sometimes', 'array'],
+            'tiktok_connection_ids.*' => ['integer'],
+            'tiktok_business_connection_ids' => ['sometimes', 'array'],
+            'tiktok_business_connection_ids.*' => ['integer'],
             'scheduled_at' => ['nullable', 'date'],
             'publish_now' => ['nullable', 'boolean'],
             'media' => ['nullable', 'array'],
@@ -133,19 +161,29 @@ class SocialPostController extends Controller
         ]);
 
         // Verify all target accounts belong to this tenant and are active
-        $accounts = SocialAccount::forTenant($tenantId)
-            ->active()
-            ->whereIn('id', $validated['account_ids'])
-            ->get();
+        $accounts = !empty($validated['account_ids'])
+            ? SocialAccount::forTenant($tenantId)->active()->whereIn('id', $validated['account_ids'])->get()
+            : collect();
 
-        if ($accounts->isEmpty()) {
+        $ttAccounts = !empty($validated['tiktok_connection_ids'])
+            ? TikTokConnection::where('tenant_id', $tenantId)->whereIn('id', $validated['tiktok_connection_ids'])->get()
+            : collect();
+
+        $ttBusinessAccounts = !empty($validated['tiktok_business_connection_ids'])
+            ? TikTokBusinessConnection::where('tenant_id', $tenantId)
+                ->where('connection_type', 'accounts_api')
+                ->whereIn('id', $validated['tiktok_business_connection_ids'])
+                ->get()
+            : collect();
+
+        if ($accounts->isEmpty() && $ttAccounts->isEmpty() && $ttBusinessAccounts->isEmpty()) {
             return response()->json([
                 'success' => false,
                 'message' => 'Please select at least one valid, active social media account.',
             ], 422);
         }
 
-        // Validate platform-specific rules (Instagram requires media)
+        // Validate platform-specific rules (Instagram requires media; TikTok requires video)
         $hasInstagram = $accounts->contains('platform', 'instagram');
         $hasMedia = !empty($validated['media']);
         if ($hasInstagram && !$hasMedia) {
@@ -155,6 +193,16 @@ class SocialPostController extends Controller
             ], 422);
         }
 
+        if ($ttAccounts->isNotEmpty() || $ttBusinessAccounts->isNotEmpty()) {
+            $hasVideo = collect($validated['media'] ?? [])->contains(fn ($m) => ($m['media_type'] ?? '') === 'video');
+            if (!$hasVideo) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'TikTok posts require an attached video (MP4/MOV/WebM).',
+                ], 422);
+            }
+        }
+
         $publishNow = $request->boolean('publish_now');
         $scheduledAt = !empty($validated['scheduled_at']) ? Carbon::parse($validated['scheduled_at']) : null;
 
@@ -162,7 +210,7 @@ class SocialPostController extends Controller
             ? SocialPost::STATUS_PUBLISHING
             : ($scheduledAt ? SocialPost::STATUS_SCHEDULED : SocialPost::STATUS_DRAFT);
 
-        return DB::transaction(function () use ($tenantId, $userId, $validated, $accounts, $initialStatus, $scheduledAt, $publishNow) {
+        return DB::transaction(function () use ($tenantId, $userId, $validated, $accounts, $ttAccounts, $ttBusinessAccounts, $initialStatus, $scheduledAt, $publishNow) {
             $post = SocialPost::create([
                 'tenant_id' => $tenantId,
                 'user_id' => $userId,
@@ -201,6 +249,28 @@ class SocialPostController extends Controller
                     'social_account_id' => $account->id,
                     'platform' => $account->platform,
                     'status' => $publishNow ? SocialPostTarget::STATUS_PUBLISHING : SocialPostTarget::STATUS_PENDING,
+                ]);
+            }
+
+            foreach ($ttAccounts as $tt) {
+                SocialPostTarget::create([
+                    'tenant_id' => $tenantId,
+                    'post_id' => $post->id,
+                    'social_account_id' => null,
+                    'platform' => 'tiktok',
+                    'status' => $publishNow ? SocialPostTarget::STATUS_PUBLISHING : SocialPostTarget::STATUS_PENDING,
+                    'metadata' => ['tiktok_connection_id' => $tt->id, 'account_name' => $tt->name],
+                ]);
+            }
+
+            foreach ($ttBusinessAccounts as $ttBiz) {
+                SocialPostTarget::create([
+                    'tenant_id' => $tenantId,
+                    'post_id' => $post->id,
+                    'social_account_id' => null,
+                    'platform' => 'tiktok_business',
+                    'status' => $publishNow ? SocialPostTarget::STATUS_PUBLISHING : SocialPostTarget::STATUS_PENDING,
+                    'metadata' => ['tiktok_business_connection_id' => $ttBiz->id, 'account_name' => $ttBiz->name],
                 ]);
             }
 

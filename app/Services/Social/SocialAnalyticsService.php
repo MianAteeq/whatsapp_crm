@@ -7,6 +7,8 @@ use App\Models\SocialPost;
 use App\Models\SocialPostTarget;
 use App\Models\SocialAnalytic;
 use App\Models\SocialComment;
+use App\Models\TikTokBusinessConnection;
+use App\Models\TikTokConnection;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -31,6 +33,9 @@ class SocialAnalyticsService
         $syncedCount = 0;
 
         foreach ($targets as $target) {
+            if (in_array($target->platform, ['tiktok', 'tiktok_business'], true)) {
+                continue;
+            }
             $account = $target->account;
             if (!$account || empty($account->access_token)) {
                 continue;
@@ -67,6 +72,23 @@ class SocialAnalyticsService
                 $syncedCount++;
             } catch (\Throwable $e) {
                 Log::warning("[SocialAnalytics] Failed to sync live metrics for target {$target->id}: " . $e->getMessage());
+            }
+        }
+
+        $ttConnections = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->where('status', 'connected')
+            ->get();
+
+        if ($ttConnections->isNotEmpty()) {
+            $accountsApi = app(TikTokAccountsApiService::class);
+            foreach ($ttConnections as $ttConn) {
+                try {
+                    $accountsApi->syncAccountAnalytics($tenantId, $ttConn);
+                    $syncedCount++;
+                } catch (\Throwable $e) {
+                    Log::info("[SocialAnalytics] TikTok Accounts API sync skipped for connection {$ttConn->id}: " . $e->getMessage());
+                }
             }
         }
 
@@ -131,6 +153,7 @@ class SocialAnalyticsService
         // 4. Compute per-target and platform-specific metrics
         $facebookTargets = $targets->where('platform', 'facebook');
         $instagramTargets = $targets->where('platform', 'instagram');
+        $tiktokTargets = $targets->filter(fn ($t) => in_array($t->platform, ['tiktok', 'tiktok_business'], true));
 
         $fbLikes = 0;
         $fbComments = 0;
@@ -138,6 +161,9 @@ class SocialAnalyticsService
         $igLikes = 0;
         $igComments = 0;
         $igShares = 0;
+        $ttLikes = 0;
+        $ttComments = 0;
+        $ttShares = 0;
 
         foreach ($facebookTargets as $t) {
             $localComments = SocialComment::where('social_post_target_id', $t->id)
@@ -157,9 +183,36 @@ class SocialAnalyticsService
             $igShares += (int) ($t->metrics['shares'] ?? 0);
         }
 
-        $totalLikes = $fbLikes + $igLikes;
-        $totalComments = $fbComments + $igComments;
-        $totalShares = $fbShares + $igShares;
+        foreach ($tiktokTargets as $t) {
+            $localComments = SocialComment::where('social_post_target_id', $t->id)
+                ->orWhere('post_id', $t->platform_post_id)
+                ->count();
+            $ttLikes += (int) ($t->metrics['likes'] ?? 0);
+            $ttComments += max((int) ($t->metrics['comments'] ?? 0), $localComments);
+            $ttShares += (int) ($t->metrics['shares'] ?? 0);
+        }
+
+        // Include synced TikTok Accounts API daily analytics when no platform filter excludes TikTok
+        $includeTikTok = empty($filters['platform']) || in_array($filters['platform'], ['tiktok', 'tiktok_business'], true);
+        $ttDaily = $includeTikTok
+            ? SocialAnalytic::where('tenant_id', $tenantId)
+                ->where('platform', 'tiktok_business')
+                ->whereDate('date', '>=', $startDate->toDateString())
+                ->whereDate('date', '<=', $endDate->toDateString())
+                ->get()
+            : collect();
+
+        $ttDailyViews = (int) $ttDaily->sum('impressions');
+        $ttDailyReach = (int) $ttDaily->sum('reach');
+        if ($ttDaily->isNotEmpty() && $tiktokTargets->isEmpty()) {
+            $ttLikes += (int) $ttDaily->sum('likes');
+            $ttComments += (int) $ttDaily->sum('comments');
+            $ttShares += (int) $ttDaily->sum('shares');
+        }
+
+        $totalLikes = $fbLikes + $igLikes + $ttLikes;
+        $totalComments = $fbComments + $igComments + $ttComments;
+        $totalShares = $fbShares + $igShares + $ttShares;
         $totalEngagement = $totalLikes + $totalComments + $totalShares;
 
         // Tally reach & impressions if returned by Meta
@@ -223,8 +276,17 @@ class SocialAnalyticsService
 
         // 6. Connected Accounts summary
         $accounts = SocialAccount::forTenant($tenantId)->active()->get();
-        $activeAccountsCount = $accounts->count();
-        $totalFollowers = $accounts->sum('followers_count');
+        $ttAccountsApi = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->where('status', 'connected')
+            ->get();
+        $ttLoginAccounts = TikTokConnection::where('tenant_id', $tenantId)
+            ->where('status', 'connected')
+            ->get();
+
+        $ttFollowers = (int) $ttAccountsApi->sum(fn ($c) => (int) ($c->metadata['profile']['followers_count'] ?? 0));
+        $activeAccountsCount = $accounts->count() + $ttAccountsApi->count() + $ttLoginAccounts->count();
+        $totalFollowers = $accounts->sum('followers_count') + $ttFollowers;
 
         return [
             'period' => [
@@ -236,8 +298,8 @@ class SocialAnalyticsService
                 'total_posts' => $targets->count(),
                 'active_accounts' => $activeAccountsCount,
                 'total_followers' => $totalFollowers,
-                'total_reach' => $totalReach,
-                'total_impressions' => $totalImpressions,
+                'total_reach' => $ttDailyReach > 0 ? (($totalReach ?? 0) + $ttDailyReach) : $totalReach,
+                'total_impressions' => $ttDailyViews > 0 ? (($totalImpressions ?? 0) + $ttDailyViews) : $totalImpressions,
                 'total_likes' => $totalLikes,
                 'total_comments' => $totalComments,
                 'total_shares' => $totalShares,
@@ -257,6 +319,15 @@ class SocialAnalyticsService
                     'likes' => $igLikes,
                     'comments' => $igComments,
                     'shares' => $igShares,
+                ],
+                'tiktok' => [
+                    'posts_count' => $tiktokTargets->count(),
+                    'accounts_count' => $ttAccountsApi->count() + $ttLoginAccounts->count(),
+                    'likes' => $ttLikes,
+                    'comments' => $ttComments,
+                    'shares' => $ttShares,
+                    'views' => $ttDailyViews,
+                    'followers_count' => $ttFollowers,
                 ],
             ],
             'top_posts' => $topPosts,

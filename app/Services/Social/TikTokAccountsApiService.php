@@ -1,0 +1,386 @@
+<?php
+
+namespace App\Services\Social;
+
+use App\Models\SocialAnalytic;
+use App\Models\SocialComment;
+use App\Models\TikTokBusinessConnection;
+use Carbon\Carbon;
+use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
+use RuntimeException;
+
+class TikTokAccountsApiService
+{
+    private const BUSINESS_API = 'https://business-api.tiktok.com/open_api/v1.3';
+
+    public function __construct(private TikTokBusinessOAuth $oauth) {}
+
+    public function capabilities(TikTokBusinessConnection $connection): array
+    {
+        $scopes = array_map('strtolower', (array) ($connection->granted_scopes ?? []));
+        $sandbox = (bool) config('services.tiktok_business.sandbox');
+        $approved = (bool) config('services.tiktok_business.accounts_approved');
+
+        $resolve = function (array $requiredScopes) use ($connection, $scopes, $sandbox, $approved): string {
+            if (!$connection->access_token) {
+                return 'authorization_required';
+            }
+            if ($connection->status === 'token_expired' || ($connection->expires_at && $connection->expires_at->isPast() && !$connection->refresh_token)) {
+                return 'token_expired';
+            }
+            if (in_array($connection->status, ['pending_app_approval', 'sandbox_restricted'], true)) {
+                return $connection->status;
+            }
+            if (!empty($scopes) && !array_intersect($requiredScopes, $scopes)) {
+                return 'permission_missing';
+            }
+            if (!$approved) {
+                return $sandbox ? 'available_for_testing' : 'pending_app_approval';
+            }
+            return 'connected';
+        };
+
+        return [
+            'insights' => $resolve(['user.info.stats', 'user.info.profile', 'user.info.basic']),
+            'videos' => $resolve(['video.list']),
+            'comments' => $resolve(['comment.list', 'comment.list.manage']),
+            'publishing' => $resolve(['video.publish']),
+        ];
+    }
+
+    public function getAccountInsights(TikTokBusinessConnection $connection, string $startDate, string $endDate): array
+    {
+        $this->ensureValidToken($connection);
+
+        $cacheKey = sprintf('tt_accounts_insights:%d:%d:%s:%s', $connection->tenant_id, $connection->id, $startDate, $endDate);
+
+        return Cache::remember($cacheKey, now()->addMinutes(5), function () use ($connection, $startDate, $endDate) {
+            $response = $this->request('get', '/business/get/', $connection->access_token, [
+                'business_id' => $connection->account_id,
+                'start_date' => $startDate,
+                'end_date' => $endDate,
+                'fields' => json_encode([
+                    'display_name',
+                    'username',
+                    'profile_image',
+                    'followers_count',
+                    'following_count',
+                    'total_likes',
+                    'videos_count',
+                    'metrics',
+                ]),
+            ]);
+
+            $this->assertOk($response, 'Failed to retrieve TikTok account insights.');
+
+            $data = (array) ($response->json('data') ?? []);
+            return [
+                'profile' => [
+                    'account_id' => $connection->account_id,
+                    'display_name' => $data['display_name'] ?? $connection->name,
+                    'username' => $data['username'] ?? $connection->username,
+                    'avatar_url' => $data['profile_image'] ?? $data['avatar_url'] ?? $connection->avatar_url,
+                    'followers_count' => isset($data['followers_count']) ? (int) $data['followers_count'] : null,
+                    'following_count' => isset($data['following_count']) ? (int) $data['following_count'] : null,
+                    'total_likes' => isset($data['total_likes']) ? (int) $data['total_likes'] : null,
+                    'videos_count' => isset($data['videos_count']) ? (int) $data['videos_count'] : null,
+                ],
+                'metrics' => (array) ($data['metrics'] ?? []),
+                'start_date' => $startDate,
+                'end_date' => $endDate,
+            ];
+        });
+    }
+
+    public function listVideos(TikTokBusinessConnection $connection, ?string $cursor = null, int $maxCount = 20): array
+    {
+        $this->ensureValidToken($connection);
+
+        $query = [
+            'business_id' => $connection->account_id,
+            'max_count' => max(1, min(20, $maxCount)),
+            'fields' => json_encode([
+                'item_id',
+                'caption',
+                'create_time',
+                'share_url',
+                'thumbnail_url',
+                'video_views',
+                'reach',
+                'likes',
+                'comments',
+                'shares',
+                'favorites',
+                'average_time_watched',
+                'total_time_watched',
+            ]),
+        ];
+        if ($cursor !== null && $cursor !== '') {
+            $query['cursor'] = $cursor;
+        }
+
+        $response = $this->request('get', '/business/video/list/', $connection->access_token, $query);
+        $this->assertOk($response, 'Failed to retrieve TikTok videos.');
+
+        $data = (array) ($response->json('data') ?? []);
+        return [
+            'videos' => (array) ($data['videos'] ?? $data['list'] ?? []),
+            'cursor' => $data['cursor'] ?? null,
+            'has_more' => (bool) ($data['has_more'] ?? false),
+        ];
+    }
+
+    public function syncAccountAnalytics(int $tenantId, TikTokBusinessConnection $connection, int $days = 30): array
+    {
+        $end = Carbon::today()->toDateString();
+        $start = Carbon::today()->subDays(max(1, min(60, $days)) - 1)->toDateString();
+
+        $insights = $this->getAccountInsights($connection, $start, $end);
+        $followers = (int) ($insights['profile']['followers_count'] ?? 0);
+        $syncedDays = 0;
+
+        foreach ((array) ($insights['metrics'] ?? []) as $row) {
+            if (!is_array($row) || empty($row['date'])) {
+                continue;
+            }
+            $date = Carbon::parse((string) $row['date'])->toDateString();
+            $views = (int) ($row['video_views'] ?? $row['impressions'] ?? 0);
+            $likes = (int) ($row['likes'] ?? 0);
+            $comments = (int) ($row['comments'] ?? 0);
+            $shares = (int) ($row['shares'] ?? 0);
+            $reach = (int) ($row['reach'] ?? $row['profile_views'] ?? 0);
+
+            SocialAnalytic::updateOrCreate(
+                [
+                    'tenant_id' => $tenantId,
+                    'platform' => 'tiktok_business',
+                    'date' => $date,
+                    'social_account_id' => null,
+                ],
+                [
+                    'reach' => $reach,
+                    'impressions' => $views,
+                    'engagement' => $likes + $comments + $shares,
+                    'likes' => $likes,
+                    'comments' => $comments,
+                    'shares' => $shares,
+                    'followers_count' => isset($row['followers_count']) ? (int) $row['followers_count'] : $followers,
+                    'metadata' => [
+                        'tiktok_business_connection_id' => $connection->id,
+                        'business_id' => $connection->account_id,
+                        'profile_views' => (int) ($row['profile_views'] ?? 0),
+                    ],
+                ]
+            );
+            $syncedDays++;
+        }
+
+        return ['synced_days' => $syncedDays, 'profile' => $insights['profile']];
+    }
+
+    public function syncVideoComments(int $tenantId, TikTokBusinessConnection $connection, string $videoId, ?string $cursor = null): array
+    {
+        $this->ensureValidToken($connection);
+
+        $query = [
+            'business_id' => $connection->account_id,
+            'video_id' => $videoId,
+            'include_replies' => true,
+            'max_count' => 30,
+        ];
+        if ($cursor !== null && $cursor !== '') {
+            $query['cursor'] = $cursor;
+        }
+
+        $response = $this->request('get', '/business/comment/list/', $connection->access_token, $query);
+        $this->assertOk($response, 'Failed to retrieve TikTok video comments.');
+
+        $comments = (array) ($response->json('data.comments') ?? $response->json('data.list') ?? []);
+        $synced = 0;
+
+        foreach ($comments as $item) {
+            $commentId = (string) ($item['comment_id'] ?? '');
+            if ($commentId === '') {
+                continue;
+            }
+
+            SocialComment::updateOrCreate(
+                [
+                    'tenant_id' => $tenantId,
+                    'platform' => 'tiktok_business',
+                    'comment_id' => $commentId,
+                ],
+                [
+                    'social_account_id' => null,
+                    'post_id' => $videoId,
+                    'parent_comment_id' => $item['parent_comment_id'] ?? null,
+                    'commenter_id' => (string) ($item['user_id'] ?? $item['unique_identifier'] ?? ''),
+                    'commenter_name' => (string) ($item['display_name'] ?? $item['username'] ?? 'TikTok User'),
+                    'commenter_avatar_url' => $item['profile_image'] ?? null,
+                    'message' => (string) ($item['text'] ?? ''),
+                    'created_time' => isset($item['create_time']) ? Carbon::createFromTimestamp((int) $item['create_time']) : now(),
+                    'metadata' => [
+                        'tiktok_business_connection_id' => $connection->id,
+                        'business_id' => $connection->account_id,
+                        'likes' => (int) ($item['likes'] ?? 0),
+                        'status' => $item['status'] ?? 'PUBLIC',
+                        'replies' => (int) ($item['replies'] ?? 0),
+                    ],
+                ]
+            );
+            $synced++;
+        }
+
+        return [
+            'synced' => $synced,
+            'cursor' => $response->json('data.cursor'),
+            'has_more' => (bool) ($response->json('data.has_more') ?? false),
+        ];
+    }
+
+    public function replyToComment(int $tenantId, TikTokBusinessConnection $connection, SocialComment $comment, string $text): array
+    {
+        $this->ensureValidToken($connection);
+
+        $trimmed = trim($text);
+        if ($trimmed === '') {
+            throw new RuntimeException('Reply text cannot be empty.', 422);
+        }
+
+        // Duplicate reply guard
+        if ($comment->is_answered && $comment->reply_message === $trimmed) {
+            return ['duplicate' => true, 'comment' => $comment];
+        }
+
+        $response = $this->request('post', '/business/comment/reply/create/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'video_id' => $comment->post_id,
+            'comment_id' => $comment->comment_id,
+            'text' => $trimmed,
+        ]);
+
+        $this->assertOk($response, 'TikTok rejected the comment reply.');
+
+        $replyData = (array) ($response->json('data') ?? []);
+        $comment->update([
+            'is_answered' => true,
+            'is_handled' => true,
+            'reply_message' => $trimmed,
+            'replied_at' => now(),
+            'metadata' => array_merge($comment->metadata ?? [], ['last_reply_id' => $replyData['comment_id'] ?? null]),
+        ]);
+
+        return ['duplicate' => false, 'reply_id' => $replyData['comment_id'] ?? null, 'comment' => $comment->fresh()];
+    }
+
+    public function moderateComment(int $tenantId, TikTokBusinessConnection $connection, SocialComment $comment, string $action): array
+    {
+        $this->ensureValidToken($connection);
+
+        if (!in_array($action, ['hide', 'unhide', 'delete'], true)) {
+            throw new RuntimeException('Unsupported TikTok comment moderation action.', 422);
+        }
+
+        if ($action === 'delete') {
+            $response = $this->request('post', '/business/comment/delete/', $connection->access_token, [
+                'business_id' => $connection->account_id,
+                'video_id' => $comment->post_id,
+                'comment_id' => $comment->comment_id,
+            ]);
+            $this->assertOk($response, 'TikTok rejected comment deletion.');
+            $comment->delete();
+            return ['deleted' => true];
+        }
+
+        $response = $this->request('post', '/business/comment/hide/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'video_id' => $comment->post_id,
+            'comment_id' => $comment->comment_id,
+            'action' => $action === 'hide' ? 'HIDE' : 'UNHIDE',
+        ]);
+        $this->assertOk($response, 'TikTok rejected comment moderation.');
+
+        $comment->update([
+            'is_handled' => true,
+            'metadata' => array_merge($comment->metadata ?? [], ['status' => $action === 'hide' ? 'HIDDEN' : 'PUBLIC']),
+        ]);
+
+        return ['status' => $action === 'hide' ? 'HIDDEN' : 'PUBLIC', 'comment' => $comment->fresh()];
+    }
+
+    public function publishVideo(TikTokBusinessConnection $connection, string $videoUrl, string $caption, array $options = []): array
+    {
+        $this->ensureValidToken($connection);
+
+        if (!filter_var($videoUrl, FILTER_VALIDATE_URL)) {
+            throw new RuntimeException('TikTok publishing requires a valid publicly accessible video URL.', 422);
+        }
+
+        $cleanCaption = mb_substr(trim($caption), 0, 2200);
+        $postInfo = [
+            'caption' => $cleanCaption,
+            'disable_comment' => !empty($options['disable_comment']),
+            'disable_duet' => !empty($options['disable_duet']),
+            'disable_stitch' => !empty($options['disable_stitch']),
+        ];
+
+        $response = $this->request('post', '/business/video/publish/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'video_url' => $videoUrl,
+            'post_info' => $postInfo,
+        ]);
+
+        $this->assertOk($response, 'TikTok Accounts API rejected video publishing.');
+
+        $data = (array) ($response->json('data') ?? []);
+        return [
+            'share_id' => $data['share_id'] ?? $data['item_id'] ?? null,
+            'item_id' => $data['item_id'] ?? null,
+            'data' => $data,
+        ];
+    }
+
+    private function request(string $method, string $path, #[\SensitiveParameter] string $accessToken, array $params = []): Response
+    {
+        $client = Http::acceptJson()
+            ->withOptions(['allow_redirects' => false])
+            ->timeout(15)
+            ->retry(2, 250, fn ($exception, $request) => $exception instanceof \Illuminate\Http\Client\ConnectionException, throw: false)
+            ->withHeaders(['Access-Token' => $accessToken]);
+
+        $url = self::BUSINESS_API . $path;
+        return $method === 'post' ? $client->post($url, $params) : $client->get($url, $params);
+    }
+
+    private function assertOk(Response $response, string $fallbackMessage): void
+    {
+        $code = $response->json('code');
+        if ($response->status() === 429) {
+            throw new RuntimeException('TikTok API rate limit reached. Please retry shortly.', 429);
+        }
+        if ($response->status() === 401 || in_array($code, [40102, 40105], true)) {
+            throw new RuntimeException('TikTok Accounts API token expired or was revoked. Re-authorize your account.', 401);
+        }
+        if ($response->status() === 403 || in_array($code, [40001, 40002, 40301], true)) {
+            throw new RuntimeException($response->json('message') ?: 'TikTok Accounts API permission missing or pending app approval.', 403);
+        }
+        if (!$response->successful() || ($code !== null && $code !== 0)) {
+            throw new RuntimeException($response->json('message') ?: $fallbackMessage, $response->status() ?: 422);
+        }
+    }
+
+    private function ensureValidToken(TikTokBusinessConnection $connection): void
+    {
+        if (!$connection->access_token) {
+            throw new RuntimeException('TikTok Accounts API account must be authorized first.', 401);
+        }
+        if ($connection->expires_at && $connection->expires_at->isPast()) {
+            if (!$connection->refresh_token || !$this->oauth->refreshMessagingToken($connection)) {
+                throw new RuntimeException('TikTok Accounts API token expired. Re-authorize your account.', 401);
+            }
+            $connection->refresh();
+        }
+    }
+}

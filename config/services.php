@@ -61,6 +61,42 @@ return [
         'base_url' => env('OPENAI_BASE_URL', 'https://api.openai.com/v1'),
     ],
 
+    'tiktok' => [
+        'sandbox_direct_post' => env('TIKTOK_SANDBOX_DIRECT_POST', false),
+        'sandbox_draft_upload' => env('TIKTOK_SANDBOX_DRAFT_UPLOAD', false),
+        'ffprobe' => env('TIKTOK_FFPROBE', 'ffprobe'),
+        'enabled' => env('TIKTOK_LOGIN_ENABLED', false),
+        'sandbox' => env('TIKTOK_SANDBOX', false),
+        'client_key' => env('TIKTOK_CLIENT_KEY'),
+        'client_secret' => env('TIKTOK_CLIENT_SECRET'),
+        'redirect_uri' => env('TIKTOK_REDIRECT_URI'),
+        'frontend_url' => env('FRONTEND_URL', 'http://localhost:3000'),
+    ],
+
+    'tiktok_business' => [
+        'enabled' => env('TIKTOK_BUSINESS_ENABLED', false),
+        'sandbox' => env('TIKTOK_BUSINESS_SANDBOX', true),
+        'app_id' => env('TIKTOK_BUSINESS_APP_ID'),
+        'app_secret' => env('TIKTOK_BUSINESS_APP_SECRET'),
+        'advertiser_redirect_uri' => env('TIKTOK_BUSINESS_ADVERTISER_REDIRECT_URI'),
+        'messaging_redirect_uri' => env('TIKTOK_BUSINESS_MESSAGING_REDIRECT_URI'),
+        'accounts_redirect_uri' => env('TIKTOK_BUSINESS_ACCOUNTS_REDIRECT_URI'),
+        'accounts_scopes' => env('TIKTOK_BUSINESS_ACCOUNTS_SCOPES', 'user.info.basic,user.info.profile,user.info.stats,video.list,comment.list,comment.list.manage,video.publish'),
+        'webhook_secret' => env('TIKTOK_BUSINESS_WEBHOOK_SECRET'),
+        'messaging_approved' => env('TIKTOK_BUSINESS_MESSAGING_APPROVED', false),
+        'leads_approved' => env('TIKTOK_BUSINESS_LEADS_APPROVED', false),
+        'accounts_approved' => env('TIKTOK_BUSINESS_ACCOUNTS_APPROVED', false),
+        'frontend_url' => env('FRONTEND_URL', 'http://localhost:3000'),
+    ],
+
+    'snapchat' => [
+        'ads_enabled' => env('SNAPCHAT_ADS_ENABLED', false),
+        'client_id' => env('SNAPCHAT_CLIENT_ID'),
+        'client_secret' => env('SNAPCHAT_CLIENT_SECRET'),
+        'redirect_uri' => env('SNAPCHAT_REDIRECT_URI'),
+        'frontend_url' => env('FRONTEND_URL', 'http://localhost:3000'),
+    ],
+
     'facebook' => [
         'app_id' => env('FACEBOOK_APP_ID', '2165361860709832'),
         'app_secret' => env('FACEBOOK_APP_SECRET', 'a66ba3654348907576a7e71437c7fe3e'),

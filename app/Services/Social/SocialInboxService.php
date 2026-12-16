@@ -41,8 +41,8 @@ class SocialInboxService
             ])
             ->orderByDesc('last_message_at');
 
-        // Filter by platform (facebook / instagram)
-        if (!empty($filters['platform']) && in_array($filters['platform'], ['facebook', 'instagram'])) {
+        // Filter by platform (facebook / instagram / tiktok_business)
+        if (!empty($filters['platform']) && in_array($filters['platform'], ['facebook', 'instagram', 'tiktok', 'tiktok_business'])) {
             $query->where('platform', $filters['platform']);
         }
 
@@ -141,6 +141,22 @@ class SocialInboxService
         $conversation = SocialConversation::forTenant($tenantId)
             ->with('account')
             ->findOrFail($conversationId);
+
+        if ($conversation->platform === 'tiktok_business' && $conversation->conversation_type === SocialConversation::TYPE_DIRECT_MESSAGE) {
+            $connId = (int) ($conversation->metadata['tiktok_business_connection_id'] ?? 0);
+            $ttConn = \App\Models\TikTokBusinessConnection::where('tenant_id', $tenantId)
+                ->where('connection_type', 'messaging_account')
+                ->findOrFail($connId);
+
+            $res = app(TikTokBusinessMessagingService::class)->sendReply(
+                $ttConn,
+                (string) $conversation->platform_conversation_id,
+                (string) ($text ?? ''),
+                $userId
+            );
+
+            return $conversation->messages()->latest('id')->firstOrFail();
+        }
 
         $account = $conversation->account;
         if (!$account || !$account->is_active) {

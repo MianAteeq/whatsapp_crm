@@ -517,6 +517,40 @@ class MetaGraphApiService
     }
 
     /**
+     * Retrieve recent published posts/media from a connected Facebook Page or Instagram Professional account
+     */
+    public function getAccountPosts(string $platform, string $accountId, #[\SensitiveParameter] string $accessToken, int $limit = 15): array
+    {
+        $limit = max(1, min(25, $limit));
+
+        if ($platform === 'facebook') {
+            $response = Http::withToken($accessToken)
+                ->timeout(10)
+                ->get("{$this->baseUrl}/{$accountId}/posts", [
+                    'fields' => 'id,message,created_time,permalink_url,full_picture,shares,likes.summary(true),comments.summary(true)',
+                    'limit' => $limit,
+                ]);
+
+            $data = $this->handleResponse($response, 'Fetch Facebook Page Posts');
+            return (array) ($data['data'] ?? []);
+        }
+
+        if ($platform === 'instagram') {
+            $response = Http::withToken($accessToken)
+                ->timeout(10)
+                ->get("{$this->baseUrl}/{$accountId}/media", [
+                    'fields' => 'id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count',
+                    'limit' => $limit,
+                ]);
+
+            $data = $this->handleResponse($response, 'Fetch Instagram Media');
+            return (array) ($data['data'] ?? []);
+        }
+
+        return [];
+    }
+
+    /**
      * Retrieve live post engagement metrics (likes, comments, etc.) from Meta
      */
     public function getPostMetrics(

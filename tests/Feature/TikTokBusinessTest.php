@@ -1,0 +1,724 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Contact;
+use App\Models\SocialAccount;
+use App\Models\SocialAnalytic;
+use App\Models\SocialComment;
+use App\Models\SocialConversation;
+use App\Models\SocialMessage;
+use App\Models\SocialPost;
+use App\Models\SocialPostTarget;
+use App\Models\TikTokBusinessConnection;
+use App\Models\TikTokConnection;
+use App\Models\TikTokPost;
+use App\Models\TikTokLeadForm;
+use App\Models\TikTokLeadSubmission;
+use App\Models\User;
+use App\Services\Social\TikTokBusinessOAuth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
+use Tests\TestCase;
+
+class TikTokBusinessTest extends TestCase
+{
+    private const API = '/api/v1/social/tiktok-business';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config([
+            'database.default' => 'sqlite',
+            'database.connections.sqlite.database' => ':memory:',
+            'services.tiktok_business.enabled' => true,
+            'services.tiktok_business.sandbox' => true,
+            'services.tiktok_business.app_id' => 'biz-app-123',
+            'services.tiktok_business.app_secret' => 'biz-secret-456',
+            'services.tiktok_business.advertiser_redirect_uri' => 'https://api.example.test' . TikTokBusinessOAuth::ADVERTISER_CALLBACK,
+            'services.tiktok_business.messaging_redirect_uri' => 'https://api.example.test' . TikTokBusinessOAuth::MESSAGING_CALLBACK,
+            'services.tiktok_business.accounts_redirect_uri' => 'https://api.example.test' . TikTokBusinessOAuth::ACCOUNTS_CALLBACK,
+            'services.tiktok_business.accounts_approved' => true,
+            'services.tiktok_business.webhook_secret' => 'wh-secret',
+            'services.tiktok_business.frontend_url' => 'https://crm.example.test',
+        ]);
+        DB::purge('sqlite');
+        foreach ([
+            '2026_04_04_174815_create_tenants_table.php',
+            '2026_06_06_000000_create_users_table.php',
+            '2026_05_06_111045_create_contacts_table.php',
+            '2026_05_06_111936_create_tags_table.php',
+            '2026_05_06_112102_create_contact_tag_table.php',
+            '2026_06_30_000000_create_automation_tables.php',
+            '2026_11_02_180000_create_social_media_planner_tables.php',
+            '2026_11_04_150000_create_unified_social_inbox_tables.php',
+            '2026_11_14_130000_create_phase_one_foundation.php',
+            '2026_12_12_010000_create_tiktok_connections.php',
+            '2026_12_13_000000_add_granted_scopes_to_tiktok_connections.php',
+            '2026_12_13_010000_create_tiktok_posts.php',
+            '2026_12_15_000000_create_tiktok_business_tables.php',
+            '2026_12_15_000001_make_social_account_id_nullable_on_inbox_tables.php',
+            '2026_12_15_000002_support_tiktok_accounts_api_in_social_tables.php',
+            '2026_12_15_000003_add_metadata_to_social_post_targets.php',
+        ] as $migration) {
+            (require database_path('migrations/' . $migration))->up();
+        }
+        if (!Schema::hasColumn('contacts', 'email_normalized')) {
+            Schema::table('contacts', fn ($t) => $t->string('email_normalized', 191)->nullable());
+        }
+        if (!Schema::hasColumn('tags', 'tenant_id')) {
+            Schema::table('tags', fn ($t) => $t->unsignedBigInteger('tenant_id')->nullable());
+        }
+        Http::preventStrayRequests();
+    }
+
+    public function test_advertiser_oauth_connects_stores_encrypted_token_and_isolates_tenants(): void
+    {
+        $tenantA = $this->user();
+        $tenantB = $this->user();
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/oauth2/access_token/' => Http::response([
+                'code' => 0,
+                'data' => ['access_token' => 'adv-token-secret', 'advertiser_ids' => ['adv-100'], 'scope' => [1, 2]],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/oauth2/advertiser/get/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => [['advertiser_id' => 'adv-100', 'advertiser_name' => 'ThrobTech Sandbox Ads']]],
+            ]),
+        ]);
+
+        $url = $this->actingAs($tenantA, 'sanctum')->postJson(self::API . '/advertiser/connect')->assertOk()->json('url');
+        parse_str(parse_url($url, PHP_URL_QUERY), $query);
+        $callback = $this->get(self::API . '/advertiser/callback?state=' . $query['state'] . '&auth_code=adv-code-1')->assertRedirect();
+        parse_str(parse_url($callback->headers->get('Location'), PHP_URL_FRAGMENT), $fragment);
+
+        $this->actingAs($tenantB, 'sanctum')->postJson(self::API . '/advertiser/confirm', ['receipt' => $fragment['tt_biz_receipt']])
+            ->assertUnprocessable();
+
+        $this->actingAs($tenantA, 'sanctum')->postJson(self::API . '/advertiser/confirm', ['receipt' => $fragment['tt_biz_receipt']])
+            ->assertOk()
+            ->assertJsonPath('status', 'connected')
+            ->assertJsonMissingPath('connection.access_token');
+
+        $conn = TikTokBusinessConnection::sole();
+        $this->assertSame('adv-token-secret', $conn->access_token);
+        $this->assertNotSame('adv-token-secret', $conn->getRawOriginal('access_token'));
+        $this->assertSame(['adv-100'], $conn->advertiser_ids);
+
+        $this->actingAs($tenantB, 'sanctum')->getJson(self::API)
+            ->assertOk()
+            ->assertJsonPath('leads.status', 'advertiser_authorization_required')
+            ->assertJsonCount(0, 'leads.accounts');
+    }
+
+    public function test_messaging_oauth_token_refresh_verify_and_unified_inbox_sync_and_webhook(): void
+    {
+        $user = $this->user();
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/tt_user/oauth2/token/' => Http::sequence()
+                ->push(['code' => 0, 'data' => [
+                    'access_token' => 'msg-access-1',
+                    'refresh_token' => 'msg-refresh-1',
+                    'expires_in' => 3600,
+                    'open_id' => 'biz-open-1',
+                    'scope' => 'user.info.basic,im.message.read,im.message.send',
+                ]])
+                ->push(['code' => 0, 'data' => [
+                    'access_token' => 'msg-access-2',
+                    'refresh_token' => 'msg-refresh-2',
+                    'expires_in' => 3600,
+                ]]),
+            'open.tiktokapis.com/v2/user/info/*' => Http::response([
+                'data' => ['user' => ['open_id' => 'biz-open-1', 'display_name' => 'ThrobTech Biz']],
+                'error' => ['code' => 'ok'],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/business/message/conversation/list/*' => Http::response([
+                'code' => 0,
+                'data' => ['conversations' => [[
+                    'conversation_id' => 'conv-99',
+                    'participant' => ['open_id' => 'cust-1', 'display_name' => 'Nadia'],
+                ]]],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/business/message/list/*' => Http::response([
+                'code' => 0,
+                'data' => ['messages' => [[
+                    'message_id' => 'm-1',
+                    'from_user' => ['open_id' => 'cust-1'],
+                    'text' => ['body' => 'Hello from TikTok'],
+                    'create_time' => now()->timestamp,
+                ]]],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/business/message/send/' => Http::response([
+                'code' => 0,
+                'data' => ['message_id' => 'm-out-1'],
+            ]),
+        ]);
+
+        $url = $this->actingAs($user, 'sanctum')->postJson(self::API . '/messaging/connect')->assertOk()->json('url');
+        parse_str(parse_url($url, PHP_URL_QUERY), $query);
+        $callback = $this->get(self::API . '/messaging/callback?state=' . $query['state'] . '&code=msg-code-1')->assertRedirect();
+        parse_str(parse_url($callback->headers->get('Location'), PHP_URL_FRAGMENT), $fragment);
+
+        $res = $this->actingAs($user, 'sanctum')->postJson(self::API . '/messaging/confirm', ['receipt' => $fragment['tt_biz_receipt']]);
+        $this->assertSame(200, $res->status(), $res->getContent());
+
+        $conn = TikTokBusinessConnection::sole();
+        $conn->update(['expires_at' => now()->subMinute()]);
+
+        // Verify should auto-refresh expired token and report available_for_testing in sandbox
+        $this->actingAs($user, 'sanctum')->postJson(self::API . '/verify')
+            ->assertOk()
+            ->assertJsonPath('verified', true)
+            ->assertJsonPath('messaging.status', 'available_for_testing');
+
+        $res = $this->actingAs($user, 'sanctum')->postJson(self::API . '/messaging/' . $conn->id . '/sync');
+        $this->assertSame(200, $res->status(), $res->getContent());
+        $res->assertJsonPath('conversations', 1)
+            ->assertJsonPath('messages', 1);
+
+        $this->assertDatabaseHas('social_conversations', [
+            'tenant_id' => $user->tenant_id,
+            'platform' => 'tiktok_business',
+            'platform_conversation_id' => 'conv-99',
+        ]);
+
+        $this->actingAs($user, 'sanctum')->postJson(self::API . '/messaging/' . $conn->id . '/send', [
+            'conversation_id' => 'conv-99',
+            'text' => 'Hi Nadia!',
+        ])->assertOk()->assertJsonPath('message_id', 'm-out-1');
+
+        // Incoming webhook with valid HMAC signature
+        $webhookBody = json_encode([
+            'user_openid' => 'biz-open-1',
+            'conversation_id' => 'conv-99',
+            'message_id' => 'm-in-2',
+            'from_user' => ['open_id' => 'cust-1', 'display_name' => 'Nadia'],
+            'text' => ['body' => 'Thanks!'],
+        ]);
+        $sig = hash_hmac('sha256', $webhookBody, 'wh-secret');
+
+        $this->postJson(self::API . '/webhook/messaging', json_decode($webhookBody, true), ['X-TikTok-Signature' => $sig])
+            ->assertOk()
+            ->assertJsonPath('processed', true);
+
+        $this->assertSame(3, SocialMessage::count());
+    }
+
+    public function test_lead_gen_forms_test_leads_and_webhook_deduplication(): void
+    {
+        $user = $this->user();
+        $conn = TikTokBusinessConnection::create([
+            'tenant_id' => $user->tenant_id,
+            'connection_type' => 'advertiser',
+            'account_id' => 'adv-200',
+            'name' => 'Sandbox Advertiser',
+            'access_token' => 'adv-token',
+            'advertiser_ids' => ['adv-200'],
+            'status' => 'connected',
+        ]);
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/page/get/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => [['page_id' => 'form-1', 'title' => 'Demo Request Form', 'status' => 'ACTIVE']]],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/page/lead/mock/create/' => Http::response([
+                'code' => 0,
+                'data' => [
+                    'lead_id' => 'lead-test-1',
+                    'field_data' => [
+                        ['field_name' => 'full_name', 'field_value' => 'Sara Test'],
+                        ['field_name' => 'email', 'field_value' => 'sara@example.com'],
+                    ],
+                ],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/page/lead/mock/get/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => [[
+                    'lead_id' => 'lead-test-1',
+                    'field_data' => [['field_name' => 'email', 'field_value' => 'sara@example.com']],
+                ]]],
+            ]),
+        ]);
+
+        $res = $this->actingAs($user, 'sanctum')->postJson(self::API . '/leads/' . $conn->id . '/forms/sync');
+        $this->assertSame(200, $res->status(), $res->getContent());
+        $res->assertJsonPath('synced', 1);
+
+        $form = TikTokLeadForm::sole();
+
+        $res = $this->actingAs($user, 'sanctum')->postJson(self::API . '/leads/forms/' . $form->id . '/test-lead', ['lead_data' => []]);
+        $this->assertSame(200, $res->status(), $res->getContent());
+        $res->assertJsonPath('created', true);
+
+        // Pulling same lead again deduplicates
+        $this->actingAs($user, 'sanctum')->postJson(self::API . '/leads/forms/' . $form->id . '/sync')
+            ->assertOk()->assertJsonPath('duplicates', 1)->assertJsonPath('created', 0);
+
+        $this->assertSame(1, TikTokLeadSubmission::count());
+        $this->assertSame(1, Contact::where('tenant_id', $user->tenant_id)->where('email', 'sara@example.com')->count());
+    }
+
+    public function test_accounts_api_oauth_profile_refresh_verify_and_tenant_isolation(): void
+    {
+        $tenantA = $this->user();
+        $tenantB = $this->user();
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/tt_user/oauth2/token/' => Http::sequence()
+                ->push(['code' => 0, 'data' => [
+                    'access_token' => 'acc-token-1',
+                    'refresh_token' => 'acc-refresh-1',
+                    'expires_in' => 3600,
+                    'open_id' => 'tt-biz-open-1',
+                    'scope' => 'user.info.basic,user.info.profile,user.info.stats,video.list,comment.list,comment.list.manage,video.publish',
+                ]])
+                ->push(['code' => 0, 'data' => [
+                    'access_token' => 'acc-token-2',
+                    'refresh_token' => 'acc-refresh-2',
+                    'expires_in' => 3600,
+                ]]),
+            'business-api.tiktok.com/open_api/v1.3/business/get/*' => Http::response([
+                'code' => 0,
+                'data' => [
+                    'display_name' => 'ThrobTech Official',
+                    'username' => 'throbtech_hq',
+                    'profile_image' => 'https://cdn.example.test/avatar.jpg',
+                    'followers_count' => 1240,
+                ],
+            ]),
+        ]);
+
+        $url = $this->actingAs($tenantA, 'sanctum')->postJson(self::API . '/accounts/connect')->assertOk()->json('url');
+        parse_str(parse_url($url, PHP_URL_QUERY), $query);
+        $callback = $this->get(self::API . '/accounts/callback?state=' . $query['state'] . '&code=acc-code-1')->assertRedirect();
+        parse_str(parse_url($callback->headers->get('Location'), PHP_URL_FRAGMENT), $fragment);
+
+        $this->actingAs($tenantA, 'sanctum')->postJson(self::API . '/accounts/confirm', ['receipt' => $fragment['tt_biz_receipt']])
+            ->assertOk()
+            ->assertJsonPath('connection.name', 'ThrobTech Official')
+            ->assertJsonPath('connection.username', 'throbtech_hq')
+            ->assertJsonPath('connection.avatar_url', 'https://cdn.example.test/avatar.jpg');
+
+        $conn = TikTokBusinessConnection::where('connection_type', 'accounts_api')->sole();
+        $this->assertSame('acc-token-1', $conn->access_token);
+        $this->assertNotSame('acc-token-1', $conn->getRawOriginal('access_token'));
+
+        // Tenant B cannot access Tenant A's connection
+        $this->actingAs($tenantB, 'sanctum')->getJson(self::API . '/accounts/' . $conn->id . '/insights')
+            ->assertNotFound();
+
+        // Expired token auto-refreshes during verify
+        $conn->update(['expires_at' => now()->subMinute()]);
+        $this->actingAs($tenantA, 'sanctum')->postJson(self::API . '/verify')
+            ->assertOk()
+            ->assertJsonPath('accounts_api.status', 'connected');
+
+        $this->assertSame('acc-token-2', $conn->fresh()->access_token);
+    }
+
+    public function test_accounts_api_insights_videos_comments_and_moderation(): void
+    {
+        $user = $this->user();
+        $conn = TikTokBusinessConnection::create([
+            'tenant_id' => $user->tenant_id,
+            'connection_type' => 'accounts_api',
+            'account_id' => 'tt-biz-open-2',
+            'name' => 'ThrobTech Studio',
+            'username' => 'throbstudio',
+            'access_token' => 'acc-live-token',
+            'refresh_token' => 'acc-live-refresh',
+            'expires_at' => now()->addHour(),
+            'granted_scopes' => ['user.info.stats', 'video.list', 'comment.list', 'comment.list.manage', 'video.publish'],
+            'status' => 'connected',
+        ]);
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/business/get/*' => Http::response([
+                'code' => 0,
+                'data' => [
+                    'display_name' => 'ThrobTech Studio',
+                    'username' => 'throbstudio',
+                    'followers_count' => 850,
+                    'metrics' => [[
+                        'date' => now()->toDateString(),
+                        'video_views' => 4200,
+                        'likes' => 310,
+                        'comments' => 24,
+                        'shares' => 15,
+                        'profile_views' => 190,
+                    ]],
+                ],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/business/video/list/*' => Http::response([
+                'code' => 0,
+                'data' => [
+                    'videos' => [[
+                        'item_id' => 'vid-101',
+                        'caption' => 'Launch Day',
+                        'video_views' => 4200,
+                        'likes' => 310,
+                        'comments' => 24,
+                        'shares' => 15,
+                    ]],
+                    'cursor' => 'next-1',
+                    'has_more' => true,
+                ],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/business/comment/list/*' => Http::response([
+                'code' => 0,
+                'data' => [
+                    'comments' => [[
+                        'comment_id' => 'c-501',
+                        'user_id' => 'u-9',
+                        'display_name' => 'Lina',
+                        'text' => 'Looks awesome!',
+                        'create_time' => now()->timestamp,
+                    ]],
+                    'has_more' => false,
+                ],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/business/comment/reply/create/' => Http::response([
+                'code' => 0,
+                'data' => ['comment_id' => 'c-reply-1'],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/business/comment/hide/' => Http::response([
+                'code' => 0,
+                'data' => [],
+            ]),
+        ]);
+
+        $this->actingAs($user, 'sanctum')->getJson(self::API . '/accounts/' . $conn->id . '/insights')
+            ->assertOk()
+            ->assertJsonPath('profile.followers_count', 850);
+
+        $this->actingAs($user, 'sanctum')->getJson(self::API . '/accounts/' . $conn->id . '/videos')
+            ->assertOk()
+            ->assertJsonPath('videos.0.item_id', 'vid-101')
+            ->assertJsonPath('has_more', true);
+
+        $this->actingAs($user, 'sanctum')->postJson(self::API . '/accounts/' . $conn->id . '/analytics/sync')
+            ->assertOk()
+            ->assertJsonPath('synced_days', 1);
+
+        $this->assertSame(1, SocialAnalytic::where('tenant_id', $user->tenant_id)->where('platform', 'tiktok_business')->count());
+
+        $this->actingAs($user, 'sanctum')->getJson('/api/v1/social/analytics?platform=tiktok_business')
+            ->assertOk()
+            ->assertJsonPath('data.platforms.tiktok.views', 4200);
+
+        $this->actingAs($user, 'sanctum')->postJson(self::API . '/accounts/' . $conn->id . '/comments/sync', ['video_id' => 'vid-101'])
+            ->assertOk()
+            ->assertJsonPath('synced', 1);
+
+        $comment = SocialComment::where('tenant_id', $user->tenant_id)->where('comment_id', 'c-501')->sole();
+
+        // Reply + duplicate reply guard
+        $this->actingAs($user, 'sanctum')->postJson(self::API . '/accounts/comments/' . $comment->id . '/reply', ['text' => 'Thank you!'])
+            ->assertOk()
+            ->assertJsonPath('duplicate', false);
+        $this->actingAs($user, 'sanctum')->postJson(self::API . '/accounts/comments/' . $comment->id . '/reply', ['text' => 'Thank you!'])
+            ->assertOk()
+            ->assertJsonPath('duplicate', true);
+
+        // Hide comment moderation
+        $this->actingAs($user, 'sanctum')->postJson(self::API . '/accounts/comments/' . $comment->id . '/moderate', ['action' => 'hide'])
+            ->assertOk()
+            ->assertJsonPath('status', 'HIDDEN');
+    }
+
+    public function test_accounts_api_video_publishing_and_calendar_integration(): void
+    {
+        $user = $this->user();
+        $conn = TikTokBusinessConnection::create([
+            'tenant_id' => $user->tenant_id,
+            'connection_type' => 'accounts_api',
+            'account_id' => 'tt-biz-open-3',
+            'name' => 'ThrobTech Publisher',
+            'username' => 'throbpub',
+            'access_token' => 'acc-pub-token',
+            'expires_at' => now()->addHour(),
+            'granted_scopes' => ['video.publish'],
+            'status' => 'connected',
+        ]);
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/business/video/publish/' => Http::response([
+                'code' => 0,
+                'data' => ['item_id' => 'tt-item-777', 'share_id' => 'tt-share-777'],
+            ]),
+        ]);
+
+        // Missing video must be rejected with 422
+        $this->actingAs($user, 'sanctum')->postJson('/api/v1/social/posts', [
+            'content' => 'Caption only',
+            'account_ids' => [],
+            'tiktok_business_connection_ids' => [$conn->id],
+        ])->assertStatus(422);
+
+        // Publish now with video executes SocialPublishService via sync queue
+        $res = $this->actingAs($user, 'sanctum')->postJson('/api/v1/social/posts', [
+            'content' => 'Scheduled TikTok Launch #throbtech',
+            'account_ids' => [],
+            'tiktok_business_connection_ids' => [$conn->id],
+            'publish_now' => true,
+            'media' => [[
+                'url' => 'https://cdn.example.test/launch.mp4',
+                'filename' => 'launch.mp4',
+                'media_type' => 'video',
+                'mime_type' => 'video/mp4',
+                'file_size' => 1024000,
+            ]],
+        ])->assertStatus(201);
+
+        $target = SocialPostTarget::where('tenant_id', $user->tenant_id)->where('platform', 'tiktok_business')->sole();
+        $this->assertSame('published', $target->status);
+        $this->assertSame('tt-item-777', $target->platform_post_id);
+
+        $this->actingAs($user, 'sanctum')->getJson('/api/v1/social/posts/calendar?platform=tiktok_business&start_date=' . now()->subDay()->toDateString() . '&end_date=' . now()->addDay()->toDateString())
+            ->assertOk()
+            ->assertJsonCount(1, 'data');
+    }
+
+    public function test_tiktok_posts_overview_merges_local_and_api_posts_with_tenant_isolation_and_refresh(): void
+    {
+        $tenantA = $this->user();
+        $tenantB = $this->user();
+
+        $loginConn = TikTokConnection::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'account_id' => 'open-a',
+            'name' => 'Creator A',
+            'access_token' => 'tok-a',
+            'expires_at' => now()->addHour(),
+            'granted_scopes' => ['user.info.basic', 'video.upload', 'video.publish'],
+            'status' => 'connected',
+        ]);
+
+        TikTokPost::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'connection_id' => $loginConn->id,
+            'request_id' => '11111111-1111-4111-8111-111111111111',
+            'workflow' => 'direct',
+            'status' => 'published',
+            'video_size' => 1024,
+            'publish_id' => 'pub-1',
+            'settings' => ['caption' => 'Coffee Shop Promotion', 'privacy' => 'SELF_ONLY', 'duration' => 24],
+        ]);
+        TikTokPost::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'connection_id' => $loginConn->id,
+            'request_id' => '22222222-2222-4222-8222-222222222222',
+            'workflow' => 'draft',
+            'status' => 'draft_delivered',
+            'video_size' => 2048,
+            'settings' => ['caption' => 'Business Intro Draft'],
+        ]);
+        TikTokPost::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'connection_id' => $loginConn->id,
+            'request_id' => '33333333-3333-4333-8333-333333333333',
+            'workflow' => 'direct',
+            'status' => 'failed',
+            'video_size' => 512,
+            'message' => 'TikTok denied access.',
+            'settings' => ['caption' => 'Product Demo'],
+        ]);
+
+        $scheduledPost = SocialPost::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'user_id' => $tenantA->id,
+            'content' => 'Travel Vlog Scheduled',
+            'status' => 'scheduled',
+            'scheduled_at' => now()->addDay(),
+        ]);
+        SocialPostTarget::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'post_id' => $scheduledPost->id,
+            'social_account_id' => null,
+            'platform' => 'tiktok',
+            'status' => 'pending',
+            'metadata' => ['tiktok_connection_id' => $loginConn->id, 'account_name' => 'Creator A'],
+        ]);
+
+        TikTokBusinessConnection::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'connection_type' => 'accounts_api',
+            'account_id' => 'biz-open-a',
+            'name' => 'Biz A',
+            'username' => 'biza_official',
+            'access_token' => 'biz-tok-a',
+            'expires_at' => now()->addHour(),
+            'granted_scopes' => ['video.list'],
+            'status' => 'connected',
+        ]);
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/business/video/list/*' => Http::response([
+                'code' => 0,
+                'data' => [
+                    'videos' => [[
+                        'item_id' => 'api-vid-99',
+                        'caption' => 'Fitness Tips from API',
+                        'thumbnail_url' => 'https://cdn.example.test/thumb.jpg',
+                        'video_views' => 8942,
+                        'likes' => 821,
+                        'comments' => 76,
+                        'shares' => 43,
+                        'create_time' => now()->timestamp,
+                    ]],
+                ],
+            ]),
+        ]);
+
+        $this->actingAs($tenantA, 'sanctum')->getJson('/api/v1/social/tiktok/posts/overview')
+            ->assertOk()
+            ->assertJsonPath('summary.total', 5)
+            ->assertJsonPath('summary.published_via_throbtech', 1)
+            ->assertJsonPath('summary.drafts', 1)
+            ->assertJsonPath('summary.scheduled', 1)
+            ->assertJsonPath('summary.failed', 1)
+            ->assertJsonPath('api_status.available', true)
+            ->assertJsonCount(5, 'posts');
+
+        // Filter by source & search
+        $this->actingAs($tenantA, 'sanctum')->getJson('/api/v1/social/tiktok/posts/overview?source=tiktok_api&search=Fitness')
+            ->assertOk()
+            ->assertJsonCount(1, 'posts')
+            ->assertJsonPath('posts.0.metrics.views', 8942);
+
+        // Tenant B isolation
+        $this->actingAs($tenantB, 'sanctum')->getJson('/api/v1/social/tiktok/posts/overview')
+            ->assertOk()
+            ->assertJsonPath('summary.total', 0)
+            ->assertJsonCount(0, 'posts');
+
+        // Refresh endpoint clears cache and returns updated overview
+        $this->actingAs($tenantA, 'sanctum')->postJson('/api/v1/social/tiktok/posts/refresh')
+            ->assertOk()
+            ->assertJsonPath('summary.total', 5);
+    }
+
+    public function test_unified_social_posts_overview_supports_all_platforms_filters_deduplication_and_tenant_isolation(): void
+    {
+        $tenantA = $this->user();
+        $tenantB = $this->user();
+
+        $fbAcc = SocialAccount::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'platform' => 'facebook',
+            'account_id' => 'fb-page-1',
+            'name' => 'ThrobTech FB',
+            'access_token' => 'fb-tok-1',
+            'is_active' => true,
+        ]);
+        $igAcc = SocialAccount::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'platform' => 'instagram',
+            'account_id' => 'ig-acc-1',
+            'name' => 'ThrobTech IG',
+            'access_token' => 'ig-tok-1',
+            'is_active' => true,
+        ]);
+        $ttAcc = TikTokConnection::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'account_id' => 'tt-open-u1',
+            'name' => 'ThrobTech TT',
+            'access_token' => 'tt-tok-u1',
+            'expires_at' => now()->addHour(),
+            'granted_scopes' => ['user.info.basic', 'video.upload'],
+            'status' => 'connected',
+        ]);
+
+        // Local published FB post (same ID returned by Meta API -> must deduplicate!)
+        $fbPost = SocialPost::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'user_id' => $tenantA->id,
+            'content' => 'Meta Launch Post',
+            'status' => 'published',
+            'published_at' => now(),
+        ]);
+        SocialPostTarget::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'post_id' => $fbPost->id,
+            'social_account_id' => $fbAcc->id,
+            'platform' => 'facebook',
+            'status' => 'published',
+            'platform_post_id' => 'fb-post-1',
+            'published_at' => now(),
+            'metrics' => ['likes' => 15, 'comments' => 3, 'shares' => 2],
+        ]);
+
+        // Local IG draft
+        $igDraft = SocialPost::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'user_id' => $tenantA->id,
+            'content' => 'IG Carousel Draft',
+            'status' => 'draft',
+        ]);
+        SocialPostTarget::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'post_id' => $igDraft->id,
+            'social_account_id' => $igAcc->id,
+            'platform' => 'instagram',
+            'status' => 'pending',
+        ]);
+
+        // Local TikTok draft
+        TikTokPost::create([
+            'tenant_id' => $tenantA->tenant_id,
+            'connection_id' => $ttAcc->id,
+            'request_id' => '44444444-4444-4444-8444-444444444444',
+            'workflow' => 'draft',
+            'status' => 'draft_delivered',
+            'video_size' => 1024,
+            'settings' => ['caption' => 'TikTok Unified Draft'],
+        ]);
+
+        Http::fake([
+            'graph.facebook.com/v21.0/fb-page-1/posts*' => Http::response([
+                'data' => [
+                    ['id' => 'fb-post-1', 'message' => 'Meta Launch Post', 'created_time' => now()->toIso8601String()],
+                    ['id' => 'fb-post-2', 'message' => 'Older FB API Post', 'created_time' => now()->subDay()->toIso8601String()],
+                ],
+            ]),
+            'graph.facebook.com/v21.0/ig-acc-1/media*' => Http::response([
+                'data' => [
+                    ['id' => 'ig-media-1', 'caption' => 'IG Reel from API', 'media_type' => 'VIDEO', 'timestamp' => now()->toIso8601String(), 'like_count' => 44, 'comments_count' => 5],
+                ],
+            ]),
+        ]);
+
+        // Total = 1 FB local + 1 FB API (fb-post-1 deduplicated!) + 1 IG draft + 1 IG API + 1 TT draft = 5
+        $this->actingAs($tenantA, 'sanctum')->getJson('/api/v1/social/posts/overview')
+            ->assertOk()
+            ->assertJsonPath('platform_counts.all', 5)
+            ->assertJsonPath('platform_counts.facebook', 2)
+            ->assertJsonPath('platform_counts.instagram', 2)
+            ->assertJsonPath('platform_counts.tiktok', 1)
+            ->assertJsonPath('summary.published', 3)
+            ->assertJsonPath('summary.drafts', 2);
+
+        // Platform + status + pagination filters
+        $this->actingAs($tenantA, 'sanctum')->getJson('/api/v1/social/posts/overview?platform=instagram&status=published&per_page=1&page=1')
+            ->assertOk()
+            ->assertJsonPath('meta.total', 1)
+            ->assertJsonPath('posts.0.platform_post_id', 'ig-media-1')
+            ->assertJsonPath('posts.0.metrics.likes', 44);
+
+        // Tenant B isolation
+        $this->actingAs($tenantB, 'sanctum')->getJson('/api/v1/social/posts/overview')
+            ->assertOk()
+            ->assertJsonPath('platform_counts.all', 0)
+            ->assertJsonCount(0, 'posts');
+    }
+
+    private function user(): User
+    {
+        $tenant = DB::table('tenants')->insertGetId(['name' => 'Test Tenant']);
+        return User::factory()->create(['tenant_id' => $tenant]);
+    }
+}

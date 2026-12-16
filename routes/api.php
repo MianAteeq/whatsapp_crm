@@ -32,6 +32,11 @@ use App\Http\Controllers\Api\EmailTemplateController;
 use App\Http\Controllers\Api\EmailSettingController;
 use App\Http\Controllers\Api\EmailTrackingController;
 use App\Http\Controllers\Api\Social\SocialAccountController;
+use App\Http\Controllers\Api\Social\SnapchatController;
+use App\Http\Controllers\Api\Social\TikTokController;
+use App\Http\Controllers\Api\Social\TikTokBusinessController;
+use App\Http\Controllers\Api\Social\TikTokPostingController;
+use App\Http\Controllers\Api\Social\SnapchatLeadAdsController;
 use App\Http\Controllers\Api\Social\SocialPostController;
 use App\Http\Controllers\Api\Social\SocialInboxController;
 use App\Http\Controllers\Api\Social\SocialAnalyticsController;
@@ -95,6 +100,18 @@ Route::post('/webhook/mailtrap', [\App\Http\Controllers\Api\MailtrapWebhookContr
  * Public Meta OAuth callback route for Social Media Planner
  */
 Route::get('/v1/social/oauth/callback', [SocialAccountController::class, 'oauthCallback']);
+Route::get('/v1/social/snapchat/callback', [SnapchatController::class, 'callback'])->middleware('throttle:30,1');
+Route::get('/v1/social/tiktok/callback', [TikTokController::class, 'callback'])->middleware('throttle:30,1');
+Route::get('/v1/social/tiktok-business/advertiser/callback', [TikTokBusinessController::class, 'advertiserCallback'])->middleware('throttle:30,1');
+Route::get('/v1/social/tiktok-business/messaging/callback', [TikTokBusinessController::class, 'messagingCallback'])->middleware('throttle:30,1');
+Route::get('/v1/social/tiktok-business/accounts/callback', [TikTokBusinessController::class, 'accountsCallback'])->middleware('throttle:30,1');
+Route::post('/v1/social/tiktok-business/webhook/messaging', [TikTokBusinessController::class, 'webhookMessaging'])->middleware('throttle:60,1');
+Route::post('/v1/social/tiktok-business/webhook/leads', [TikTokBusinessController::class, 'webhookLeads'])->middleware('throttle:60,1');
+
+/**
+ * Public Snapchat Lead Ads webhook (HMAC-SHA256 signed, verified per form integration)
+ */
+Route::post('/v1/social/snapchat/leadgen/webhook', [SnapchatLeadAdsController::class, 'webhook'])->middleware('throttle:120,1');
 Route::get('/social/oauth/callback', [SocialAccountController::class, 'oauthCallback']);
 Route::get('/social/facebook/callback', [SocialAccountController::class, 'oauthCallback']);
 
@@ -618,6 +635,56 @@ Route::middleware('auth:sanctum')->group(function () {
     // Social Media Planner Routes
     // ============================================
     Route::prefix('v1/social')->group(function () {
+        Route::get('/tiktok', [TikTokController::class, 'index']);
+        Route::post('/tiktok/verify', [TikTokController::class, 'verify'])->middleware('throttle:10,1');
+        Route::post('/tiktok/connect', [TikTokController::class, 'start'])->middleware('throttle:10,1');
+        Route::post('/tiktok/confirm', [TikTokController::class, 'confirm'])->middleware('throttle:10,1');
+        Route::get('/tiktok/posts', [TikTokPostingController::class, 'index']);
+        Route::get('/tiktok/posts/overview', [TikTokPostingController::class, 'overview']);
+        Route::post('/tiktok/posts/refresh', [TikTokPostingController::class, 'refreshOverview'])->middleware('throttle:10,1');
+        Route::get('/tiktok/{id}/creator', [TikTokPostingController::class, 'creator'])->whereNumber('id')->middleware('throttle:6,1');
+        Route::post('/tiktok/{id}/posts', [TikTokPostingController::class, 'store'])->whereNumber('id')->middleware('throttle:6,1');
+        Route::post('/tiktok/{id}/verify', [TikTokController::class, 'verifyAccount'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::post('/tiktok/{id}/refresh', [TikTokController::class, 'refresh'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::delete('/tiktok/{id}', [TikTokController::class, 'disconnect'])->whereNumber('id');
+        // TikTok for Business (separate Business API app: Messaging & Lead Generation)
+        Route::get('/tiktok-business', [TikTokBusinessController::class, 'index']);
+        Route::post('/tiktok-business/verify', [TikTokBusinessController::class, 'verify'])->middleware('throttle:10,1');
+        Route::post('/tiktok-business/advertiser/connect', [TikTokBusinessController::class, 'startAdvertiser'])->middleware('throttle:10,1');
+        Route::post('/tiktok-business/advertiser/confirm', [TikTokBusinessController::class, 'confirmAdvertiser'])->middleware('throttle:10,1');
+        Route::post('/tiktok-business/messaging/connect', [TikTokBusinessController::class, 'startMessaging'])->middleware('throttle:10,1');
+        Route::post('/tiktok-business/messaging/confirm', [TikTokBusinessController::class, 'confirmMessaging'])->middleware('throttle:10,1');
+        Route::post('/tiktok-business/accounts/connect', [TikTokBusinessController::class, 'startAccounts'])->middleware('throttle:10,1');
+        Route::post('/tiktok-business/accounts/confirm', [TikTokBusinessController::class, 'confirmAccounts'])->middleware('throttle:10,1');
+        Route::get('/tiktok-business/accounts/{id}/insights', [TikTokBusinessController::class, 'accountsInsights'])->whereNumber('id');
+        Route::get('/tiktok-business/accounts/{id}/videos', [TikTokBusinessController::class, 'accountsVideos'])->whereNumber('id');
+        Route::post('/tiktok-business/accounts/{id}/analytics/sync', [TikTokBusinessController::class, 'syncAccountsAnalytics'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::post('/tiktok-business/accounts/{id}/comments/sync', [TikTokBusinessController::class, 'syncVideoComments'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::get('/tiktok-business/accounts/comments', [TikTokBusinessController::class, 'listAccountsComments']);
+        Route::post('/tiktok-business/accounts/comments/{commentId}/reply', [TikTokBusinessController::class, 'replyAccountsComment'])->whereNumber('commentId')->middleware('throttle:20,1');
+        Route::post('/tiktok-business/accounts/comments/{commentId}/moderate', [TikTokBusinessController::class, 'moderateComment'])->whereNumber('commentId')->middleware('throttle:20,1');
+        Route::post('/tiktok-business/{id}/refresh', [TikTokBusinessController::class, 'refresh'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::delete('/tiktok-business/{id}', [TikTokBusinessController::class, 'disconnect'])->whereNumber('id');
+        Route::post('/tiktok-business/messaging/{id}/sync', [TikTokBusinessController::class, 'syncConversations'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::post('/tiktok-business/messaging/{id}/send', [TikTokBusinessController::class, 'sendMessage'])->whereNumber('id')->middleware('throttle:20,1');
+        Route::post('/tiktok-business/leads/{id}/forms/sync', [TikTokBusinessController::class, 'syncForms'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::post('/tiktok-business/leads/forms/{formId}/sync', [TikTokBusinessController::class, 'syncLeads'])->whereNumber('formId')->middleware('throttle:10,1');
+        Route::post('/tiktok-business/leads/forms/{formId}/test-lead', [TikTokBusinessController::class, 'createTestLead'])->whereNumber('formId')->middleware('throttle:10,1');
+        Route::get('/snapchat', [SnapchatController::class, 'index']);
+        Route::post('/snapchat/connect', [SnapchatController::class, 'start'])->middleware('throttle:10,1');
+        Route::post('/snapchat/{id}/refresh', [SnapchatController::class, 'refresh'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::delete('/snapchat/{id}', [SnapchatController::class, 'disconnect'])->whereNumber('id');
+        // Snapchat Lead Ads (form sync is supported; lead delivery is webhook-only)
+        Route::get('/snapchat/lead-ads/capability', [SnapchatLeadAdsController::class, 'capability']);
+        Route::get('/snapchat/lead-ads/metrics', [SnapchatLeadAdsController::class, 'metrics']);
+        Route::post('/snapchat/lead-ads/forms/sync', [SnapchatLeadAdsController::class, 'syncForms'])->middleware('throttle:10,1');
+        Route::get('/snapchat/lead-ads/forms', [SnapchatLeadAdsController::class, 'forms']);
+        Route::get('/snapchat/lead-ads/forms/{id}', [SnapchatLeadAdsController::class, 'form'])->whereNumber('id');
+        Route::put('/snapchat/lead-ads/forms/{id}', [SnapchatLeadAdsController::class, 'updateForm'])->whereNumber('id');
+        Route::post('/snapchat/lead-ads/forms/{id}/webhook', [SnapchatLeadAdsController::class, 'registerWebhook'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::delete('/snapchat/lead-ads/forms/{id}/webhook', [SnapchatLeadAdsController::class, 'deleteWebhook'])->whereNumber('id');
+        Route::get('/snapchat/lead-ads/submissions', [SnapchatLeadAdsController::class, 'submissions']);
+        Route::post('/snapchat/lead-ads/submissions/{id}/reprocess', [SnapchatLeadAdsController::class, 'reprocess'])->whereNumber('id');
         // Accounts
         Route::get('/accounts', [SocialAccountController::class, 'index']);
         Route::get('/accounts/connect-url', [SocialAccountController::class, 'connectUrl']);
@@ -635,6 +702,8 @@ Route::middleware('auth:sanctum')->group(function () {
 
         // Posts & Content Calendar
         Route::get('/posts', [SocialPostController::class, 'index']);
+        Route::get('/posts/overview', [SocialPostController::class, 'overview']);
+        Route::post('/posts/refresh', [SocialPostController::class, 'refreshOverview'])->middleware('throttle:10,1');
         Route::get('/posts/calendar', [SocialPostController::class, 'calendar']);
         Route::post('/posts', [SocialPostController::class, 'store']);
         Route::get('/posts/{id}', [SocialPostController::class, 'show']);

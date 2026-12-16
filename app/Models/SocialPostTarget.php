@@ -31,12 +31,14 @@ class SocialPostTarget extends Model
         'error_message',
         'retry_count',
         'metrics',
+        'metadata',
     ];
 
     protected $casts = [
         'published_at' => 'datetime',
         'retry_count' => 'integer',
         'metrics' => 'array',
+        'metadata' => 'array',
     ];
 
     protected static function booted(): void
