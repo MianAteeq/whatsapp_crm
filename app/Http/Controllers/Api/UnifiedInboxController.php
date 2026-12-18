@@ -122,6 +122,22 @@ class UnifiedInboxController extends Controller
             $lastInboundAt = Message::where('tenant_id', $tenantId)->where('conversation_id', $sourceId)->where('direction', 'incoming')->latest('created_at')->value('created_at');
             $conversation->can_send_freeform = $lastInboundAt && now()->diffInHours($lastInboundAt, true) <= 24;
             $conversation->send_restriction = $conversation->can_send_freeform ? null : 'The WhatsApp customer-service window is closed. Send an approved WhatsApp template to reopen messaging.';
+        } elseif (in_array($channel, ['facebook', 'instagram'], true)) {
+            $convType = SocialConversation::where('tenant_id', $tenantId)->whereKey($sourceId)->value('conversation_type');
+            if ($convType === SocialConversation::TYPE_DIRECT_MESSAGE) {
+                $lastInboundAt = SocialMessage::where('tenant_id', $tenantId)
+                    ->where('social_conversation_id', $sourceId)
+                    ->where('sender_type', SocialMessage::SENDER_CUSTOMER)
+                    ->latest('sent_at')
+                    ->value('sent_at');
+                $conversation->can_send_freeform = $lastInboundAt && now()->diffInHours($lastInboundAt, true) <= 24;
+                $conversation->send_restriction = $conversation->can_send_freeform
+                    ? null
+                    : 'Meta\'s 24-hour messaging window has closed for this conversation. You can reply again once the customer sends a new message.';
+            } else {
+                $conversation->can_send_freeform = true;
+                $conversation->send_restriction = null;
+            }
         } else {
             $conversation->can_send_freeform = true;
             $conversation->send_restriction = null;
