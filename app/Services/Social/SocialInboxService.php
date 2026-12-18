@@ -196,7 +196,7 @@ class SocialInboxService
         $crmUser = $userId ? User::find($userId) : null;
         $preview = $text ?: ($attachmentUrl ? "[{$attachmentType} Attachment]" : '');
 
-        $message = DB::transaction(function () use (
+        $upsertMessage = function () use (
             $tenantId,
             $conversation,
             $account,
@@ -208,42 +208,88 @@ class SocialInboxService
             $platformMessageId,
             $preview
         ) {
-            $msg = SocialMessage::create([
-                'tenant_id' => $tenantId,
-                'social_conversation_id' => $conversation->id,
-                'social_account_id' => $account->id,
-                'sender_type' => SocialMessage::SENDER_AGENT,
-                'sender_user_id' => $userId,
-                'sender_id' => (string) $account->account_id,
-                'sender_name' => $crmUser ? $crmUser->name : $account->name,
-                'sender_avatar_url' => $crmUser ? $crmUser->avatar : $account->profile_picture_url,
-                'message_text' => $text,
-                'platform_message_id' => $platformMessageId,
-                'status' => SocialMessage::STATUS_SENT,
-                'sent_at' => now(),
-            ]);
+            return DB::transaction(function () use (
+                $tenantId,
+                $conversation,
+                $account,
+                $userId,
+                $crmUser,
+                $text,
+                $attachmentUrl,
+                $attachmentType,
+                $platformMessageId,
+                $preview
+            ) {
+                $msg = null;
 
-            if ($attachmentUrl) {
-                SocialMessageAttachment::create([
-                    'tenant_id' => $tenantId,
-                    'social_message_id' => $msg->id,
-                    'attachment_type' => $attachmentType ?? 'image',
-                    'url' => $attachmentUrl,
-                    'file_name' => basename(parse_url($attachmentUrl, PHP_URL_PATH)),
+                // If the echo webhook already persisted this platform_message_id, reuse it instead of creating a duplicate
+                if (!empty($platformMessageId)) {
+                    $msg = SocialMessage::where('tenant_id', $tenantId)
+                        ->where('platform_message_id', $platformMessageId)
+                        ->lockForUpdate()
+                        ->first();
+                }
+
+                if ($msg) {
+                    $msg->update([
+                        'sender_user_id' => $msg->sender_user_id ?? $userId,
+                        'sender_name' => $crmUser ? $crmUser->name : $msg->sender_name,
+                        'sender_avatar_url' => $crmUser ? $crmUser->avatar : $msg->sender_avatar_url,
+                    ]);
+                } else {
+                    $msg = SocialMessage::create([
+                        'tenant_id' => $tenantId,
+                        'social_conversation_id' => $conversation->id,
+                        'social_account_id' => $account->id,
+                        'sender_type' => SocialMessage::SENDER_AGENT,
+                        'sender_user_id' => $userId,
+                        'sender_id' => (string) $account->account_id,
+                        'sender_name' => $crmUser ? $crmUser->name : $account->name,
+                        'sender_avatar_url' => $crmUser ? $crmUser->avatar : $account->profile_picture_url,
+                        'message_text' => $text,
+                        'platform_message_id' => $platformMessageId,
+                        'status' => SocialMessage::STATUS_SENT,
+                        'sent_at' => now(),
+                    ]);
+                }
+
+                if ($attachmentUrl) {
+                    SocialMessageAttachment::firstOrCreate(
+                        [
+                            'tenant_id' => $tenantId,
+                            'social_message_id' => $msg->id,
+                            'url' => $attachmentUrl,
+                        ],
+                        [
+                            'attachment_type' => $attachmentType ?? 'image',
+                            'file_name' => basename(parse_url($attachmentUrl, PHP_URL_PATH)),
+                        ]
+                    );
+                }
+
+                // Update conversation last message & timestamp
+                $conversation->update([
+                    'last_message_at' => now(),
+                    'last_message_preview' => $preview,
+                    'last_message_sender' => 'agent',
+                    'is_unread' => false,
+                    'unread_count' => 0,
                 ]);
+
+                return $msg;
+            });
+        };
+
+        if (!empty($platformMessageId)) {
+            $lockKey = 'social_msg_upsert_' . $tenantId . '_' . md5((string) $platformMessageId);
+            try {
+                $message = \Illuminate\Support\Facades\Cache::lock($lockKey, 10)->block(5, $upsertMessage);
+            } catch (\Throwable $e) {
+                $message = $upsertMessage();
             }
-
-            // Update conversation last message & timestamp
-            $conversation->update([
-                'last_message_at' => now(),
-                'last_message_preview' => $preview,
-                'last_message_sender' => 'agent',
-                'is_unread' => false,
-                'unread_count' => 0,
-            ]);
-
-            return $msg;
-        });
+        } else {
+            $message = $upsertMessage();
+        }
 
         $loadedMessage = $message->load('attachments', 'agentUser:id,name,avatar');
 

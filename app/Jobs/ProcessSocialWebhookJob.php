@@ -14,6 +14,7 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Exception;
 
@@ -245,37 +246,77 @@ class ProcessSocialWebhookJob implements ShouldQueue
             $preview = $text ?: '[Media Attachment]';
 
             // Create or update SocialMessage (deduplicate echo of recently sent agent reply)
-            $socialMsg = SocialMessage::where('tenant_id', $tenantId)
-                ->where('platform_message_id', $mid)
-                ->first();
+            $upsertWebhookMessage = function () use (
+                $tenantId,
+                $mid,
+                $isEcho,
+                $text,
+                $conversation,
+                $account,
+                $senderType,
+                $senderId,
+                $timestamp
+            ) {
+                return DB::transaction(function () use (
+                    $tenantId,
+                    $mid,
+                    $isEcho,
+                    $text,
+                    $conversation,
+                    $account,
+                    $senderType,
+                    $senderId,
+                    $timestamp
+                ) {
+                    $socialMsg = SocialMessage::where('tenant_id', $tenantId)
+                        ->where('platform_message_id', $mid)
+                        ->lockForUpdate()
+                        ->first();
 
-            if (!$socialMsg && $isEcho && $text !== '') {
-                $socialMsg = SocialMessage::where('tenant_id', $tenantId)
-                    ->where('social_conversation_id', $conversation->id)
-                    ->where('sender_type', SocialMessage::SENDER_AGENT)
-                    ->where('message_text', $text)
-                    ->where('sent_at', '>=', now()->subMinutes(10))
-                    ->latest('id')
-                    ->first();
-            }
+                    if (!$socialMsg && $isEcho && $text !== '') {
+                        $socialMsg = SocialMessage::where('tenant_id', $tenantId)
+                            ->where('social_conversation_id', $conversation->id)
+                            ->where('sender_type', SocialMessage::SENDER_AGENT)
+                            ->whereNull('platform_message_id')
+                            ->where('message_text', $text)
+                            ->where('sent_at', '>=', now()->subMinutes(10))
+                            ->latest('id')
+                            ->lockForUpdate()
+                            ->first();
+                    }
 
-            $msgAttrs = [
-                'social_conversation_id' => $conversation->id,
-                'social_account_id' => $account->id,
-                'sender_type' => $senderType,
-                'sender_id' => $senderId,
-                'sender_name' => $isEcho ? $account->name : $conversation->participant_name,
-                'sender_avatar_url' => $isEcho ? $account->profile_picture_url : $conversation->participant_avatar_url,
-                'message_text' => $text,
-                'platform_message_id' => $mid,
-                'status' => SocialMessage::STATUS_DELIVERED,
-                'sent_at' => $timestamp,
-            ];
+                    $msgAttrs = [
+                        'social_conversation_id' => $conversation->id,
+                        'social_account_id' => $account->id,
+                        'sender_type' => $senderType,
+                        'sender_id' => $senderId,
+                        'sender_name' => ($socialMsg && $socialMsg->sender_user_id)
+                            ? $socialMsg->sender_name
+                            : ($isEcho ? $account->name : $conversation->participant_name),
+                        'sender_avatar_url' => ($socialMsg && $socialMsg->sender_user_id)
+                            ? $socialMsg->sender_avatar_url
+                            : ($isEcho ? $account->profile_picture_url : $conversation->participant_avatar_url),
+                        'message_text' => $text,
+                        'platform_message_id' => $mid,
+                        'status' => SocialMessage::STATUS_DELIVERED,
+                        'sent_at' => $timestamp,
+                    ];
 
-            if ($socialMsg) {
-                $socialMsg->update($msgAttrs);
-            } else {
-                $socialMsg = SocialMessage::create($msgAttrs + ['tenant_id' => $tenantId]);
+                    if ($socialMsg) {
+                        $socialMsg->update($msgAttrs);
+                    } else {
+                        $socialMsg = SocialMessage::create($msgAttrs + ['tenant_id' => $tenantId]);
+                    }
+
+                    return $socialMsg;
+                });
+            };
+
+            $lockKey = 'social_msg_upsert_' . $tenantId . '_' . md5((string) $mid);
+            try {
+                $socialMsg = \Illuminate\Support\Facades\Cache::lock($lockKey, 10)->block(5, $upsertWebhookMessage);
+            } catch (\Throwable $e) {
+                $socialMsg = $upsertWebhookMessage();
             }
 
             // Handle Attachments
