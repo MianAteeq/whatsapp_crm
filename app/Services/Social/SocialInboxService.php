@@ -397,23 +397,39 @@ class SocialInboxService
         $isFromAccount = ($fromId === (string) $account->account_id || ($linkedPageId && $fromId === (string) $linkedPageId));
         $senderType = $isFromAccount ? SocialMessage::SENDER_AGENT : SocialMessage::SENDER_CUSTOMER;
 
-        $message = SocialMessage::updateOrCreate(
-            [
-                'tenant_id' => $tenantId,
-                'platform_message_id' => $mid,
-            ],
-            [
-                'social_conversation_id' => $conversation->id,
-                'social_account_id' => $account->id,
-                'sender_type' => $senderType,
-                'sender_id' => $fromId ?: $conversation->participant_id,
-                'sender_name' => $fromName ?: ($isFromAccount ? $account->name : $conversation->participant_name),
-                'sender_avatar_url' => $isFromAccount ? $account->profile_picture_url : $conversation->participant_avatar_url,
-                'message_text' => $text,
-                'status' => SocialMessage::STATUS_DELIVERED,
-                'sent_at' => $createdTime,
-            ]
-        );
+        $existing = SocialMessage::where('tenant_id', $tenantId)
+            ->where('platform_message_id', $mid)
+            ->first();
+
+        if (!$existing && $isFromAccount && $text !== '') {
+            $existing = SocialMessage::where('tenant_id', $tenantId)
+                ->where('social_conversation_id', $conversation->id)
+                ->where('sender_type', SocialMessage::SENDER_AGENT)
+                ->where('message_text', $text)
+                ->where('sent_at', '>=', now()->subMinutes(10))
+                ->latest('id')
+                ->first();
+        }
+
+        $attrs = [
+            'social_conversation_id' => $conversation->id,
+            'social_account_id' => $account->id,
+            'sender_type' => $senderType,
+            'sender_id' => $fromId ?: $conversation->participant_id,
+            'sender_name' => $fromName ?: ($isFromAccount ? $account->name : $conversation->participant_name),
+            'sender_avatar_url' => $isFromAccount ? $account->profile_picture_url : $conversation->participant_avatar_url,
+            'message_text' => $text,
+            'platform_message_id' => $mid,
+            'status' => SocialMessage::STATUS_DELIVERED,
+            'sent_at' => $createdTime,
+        ];
+
+        if ($existing) {
+            $existing->update($attrs);
+            $message = $existing;
+        } else {
+            $message = SocialMessage::create($attrs + ['tenant_id' => $tenantId]);
+        }
 
         // Attachments
         $attachments = $metaMessage['attachments']['data'] ?? [];

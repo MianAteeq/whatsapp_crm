@@ -244,24 +244,39 @@ class ProcessSocialWebhookJob implements ShouldQueue
             $senderType = $isEcho ? SocialMessage::SENDER_AGENT : SocialMessage::SENDER_CUSTOMER;
             $preview = $text ?: '[Media Attachment]';
 
-            // Create SocialMessage
-            $socialMsg = SocialMessage::updateOrCreate(
-                [
-                    'tenant_id' => $tenantId,
-                    'platform_message_id' => $mid,
-                ],
-                [
-                    'social_conversation_id' => $conversation->id,
-                    'social_account_id' => $account->id,
-                    'sender_type' => $senderType,
-                    'sender_id' => $senderId,
-                    'sender_name' => $isEcho ? $account->name : $conversation->participant_name,
-                    'sender_avatar_url' => $isEcho ? $account->profile_picture_url : $conversation->participant_avatar_url,
-                    'message_text' => $text,
-                    'status' => SocialMessage::STATUS_DELIVERED,
-                    'sent_at' => $timestamp,
-                ]
-            );
+            // Create or update SocialMessage (deduplicate echo of recently sent agent reply)
+            $socialMsg = SocialMessage::where('tenant_id', $tenantId)
+                ->where('platform_message_id', $mid)
+                ->first();
+
+            if (!$socialMsg && $isEcho && $text !== '') {
+                $socialMsg = SocialMessage::where('tenant_id', $tenantId)
+                    ->where('social_conversation_id', $conversation->id)
+                    ->where('sender_type', SocialMessage::SENDER_AGENT)
+                    ->where('message_text', $text)
+                    ->where('sent_at', '>=', now()->subMinutes(10))
+                    ->latest('id')
+                    ->first();
+            }
+
+            $msgAttrs = [
+                'social_conversation_id' => $conversation->id,
+                'social_account_id' => $account->id,
+                'sender_type' => $senderType,
+                'sender_id' => $senderId,
+                'sender_name' => $isEcho ? $account->name : $conversation->participant_name,
+                'sender_avatar_url' => $isEcho ? $account->profile_picture_url : $conversation->participant_avatar_url,
+                'message_text' => $text,
+                'platform_message_id' => $mid,
+                'status' => SocialMessage::STATUS_DELIVERED,
+                'sent_at' => $timestamp,
+            ];
+
+            if ($socialMsg) {
+                $socialMsg->update($msgAttrs);
+            } else {
+                $socialMsg = SocialMessage::create($msgAttrs + ['tenant_id' => $tenantId]);
+            }
 
             // Handle Attachments
             if (!empty($msgData['attachments'])) {
