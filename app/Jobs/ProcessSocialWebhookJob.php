@@ -273,14 +273,18 @@ class ProcessSocialWebhookJob implements ShouldQueue
                         ->lockForUpdate()
                         ->first();
 
-                    if (!$socialMsg && $isEcho && $text !== '') {
-                        $socialMsg = SocialMessage::where('tenant_id', $tenantId)
+                    if (!$socialMsg && $isEcho) {
+                        $fallbackQuery = SocialMessage::where('tenant_id', $tenantId)
                             ->where('social_conversation_id', $conversation->id)
                             ->where('sender_type', SocialMessage::SENDER_AGENT)
-                            ->whereNull('platform_message_id')
-                            ->where('message_text', $text)
-                            ->where('sent_at', '>=', now()->subMinutes(10))
-                            ->latest('id')
+                            ->where('status', SocialMessage::STATUS_SENT)
+                            ->where('sent_at', '>=', now()->subMinutes(5));
+
+                        if ($text !== '') {
+                            $fallbackQuery->where('message_text', $text);
+                        }
+
+                        $socialMsg = $fallbackQuery->orderBy('id', 'asc')
                             ->lockForUpdate()
                             ->first();
                     }

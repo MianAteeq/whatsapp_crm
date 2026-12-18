@@ -222,10 +222,23 @@ class SocialInboxService
             ) {
                 $msg = null;
 
-                // If the echo webhook already persisted this platform_message_id, reuse it instead of creating a duplicate
+                // If the echo webhook already persisted this platform_message_id (or Instagram's different echo mid), reuse it
                 if (!empty($platformMessageId)) {
                     $msg = SocialMessage::where('tenant_id', $tenantId)
                         ->where('platform_message_id', $platformMessageId)
+                        ->lockForUpdate()
+                        ->first();
+                }
+
+                if (!$msg && !empty($text)) {
+                    $msg = SocialMessage::where('tenant_id', $tenantId)
+                        ->where('social_conversation_id', $conversation->id)
+                        ->where('sender_type', SocialMessage::SENDER_AGENT)
+                        ->where('status', SocialMessage::STATUS_DELIVERED)
+                        ->whereNull('sender_user_id')
+                        ->where('message_text', $text)
+                        ->where('sent_at', '>=', now()->subSeconds(15))
+                        ->orderBy('id', 'desc')
                         ->lockForUpdate()
                         ->first();
                 }
