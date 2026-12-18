@@ -391,27 +391,44 @@ class SocialInboxService
                     // Auto-match existing CRM Contact
                     $matchedContact = $this->matchContact($tenantId, $participantName, $participantUsername);
 
-                    // Find or create conversation
-                    $conversation = SocialConversation::updateOrCreate(
-                        [
+                    // Find existing conversation by platform_conversation_id OR participant_id (prevents duplicate with webhook-created conversation)
+                    $conversation = SocialConversation::where('tenant_id', $tenantId)
+                        ->where('social_account_id', $account->id)
+                        ->where('conversation_type', SocialConversation::TYPE_DIRECT_MESSAGE)
+                        ->where(function ($q) use ($convId, $participantId) {
+                            $q->where('platform_conversation_id', $convId);
+                            if ($participantId && $participantId !== 'unknown') {
+                                $q->orWhere('participant_id', $participantId);
+                            }
+                        })
+                        ->orderByRaw('CASE WHEN platform_conversation_id = ? THEN 0 ELSE 1 END', [$convId])
+                        ->first();
+
+                    $convAttrs = [
+                        'platform_conversation_id' => $convId,
+                        'contact_id' => $matchedContact ? $matchedContact->id : ($conversation?->contact_id),
+                        'platform' => $account->platform,
+                        'conversation_type' => SocialConversation::TYPE_DIRECT_MESSAGE,
+                        'participant_id' => $participantId,
+                        'participant_name' => $participantName !== 'Customer' ? $participantName : ($conversation?->participant_name ?? 'Customer'),
+                        'participant_username' => $participantUsername ?: $conversation?->participant_username,
+                        'participant_avatar_url' => $participantAvatar ?: $conversation?->participant_avatar_url,
+                        'is_unread' => $unreadCount > 0,
+                        'unread_count' => $unreadCount,
+                        'last_message_at' => $updatedTime,
+                        'last_message_preview' => $snippet ?: ($conversation?->last_message_preview ?? ''),
+                    ];
+
+                    if ($conversation) {
+                        $conversation->update($convAttrs);
+                    } else {
+                        $conversation = SocialConversation::create($convAttrs + [
                             'tenant_id' => $tenantId,
                             'social_account_id' => $account->id,
-                            'platform_conversation_id' => $convId,
-                        ],
-                        [
-                            'contact_id' => $matchedContact ? $matchedContact->id : null,
-                            'platform' => $account->platform,
-                            'conversation_type' => SocialConversation::TYPE_DIRECT_MESSAGE,
-                            'participant_id' => $participantId,
-                            'participant_name' => $participantName,
-                            'participant_username' => $participantUsername,
-                            'participant_avatar_url' => $participantAvatar,
-                            'is_unread' => $unreadCount > 0,
-                            'unread_count' => $unreadCount,
-                            'last_message_at' => $updatedTime,
-                            'last_message_preview' => $snippet,
-                        ]
-                    );
+                            'status' => SocialConversation::STATUS_OPEN,
+                            'priority' => SocialConversation::PRIORITY_NORMAL,
+                        ]);
+                    }
 
                     // Ingest messages within this conversation
                     $messagesList = $metaConv['messages']['data'] ?? [];
