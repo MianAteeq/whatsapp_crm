@@ -13,7 +13,7 @@ use Illuminate\Validation\Rule;
 
 class UnifiedInboxController extends Controller
 {
-    private const CHANNELS = ['whatsapp', 'facebook', 'instagram'];
+    private const CHANNELS = ['whatsapp', 'facebook', 'instagram', 'tiktok_business', 'tiktok'];
 
     public function bootstrap(Request $request, AccessService $access)
     {
@@ -43,7 +43,14 @@ class UnifiedInboxController extends Controller
             $term = '%' . str_replace(['%', '_'], ['\\%', '\\_'], trim($request->string('search')->toString())) . '%';
             $query->where(fn ($q) => $q->where('u.display_name', 'like', $term)->orWhere('u.external_id', 'like', $term)->orWhere('u.last_message', 'like', $term));
         }
-        if ($request->filled('channel')) $query->where('u.channel', $request->string('channel'));
+        if ($request->filled('channel')) {
+            $ch = (string) $request->string('channel');
+            if ($ch === 'tiktok') {
+                $query->whereIn('u.channel', ['tiktok', 'tiktok_business']);
+            } else {
+                $query->where('u.channel', $ch);
+            }
+        }
         if ($request->filled('status')) $query->whereRaw("COALESCE(state.status, u.source_status) = ?", [$request->string('status')]);
 
         $countsQuery = clone $query;
