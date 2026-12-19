@@ -397,12 +397,24 @@ class TikTokBusinessController extends Controller
         }
     }
 
-    public function disconnect(Request $request, int $id)
+    public function disconnect(Request $request, int $id, TikTokBusinessOAuth $oauth)
     {
-        $connection = TikTokBusinessConnection::where('tenant_id', $this->tenant($request))->findOrFail($id);
+        $tenantId = $this->tenant($request);
+        $connection = TikTokBusinessConnection::where('tenant_id', $tenantId)->findOrFail($id);
+
+        $revoked = $oauth->revokeToken($connection);
+
+        SocialComment::where('tenant_id', $tenantId)
+            ->where('platform', 'tiktok_business')
+            ->where('metadata->tiktok_business_connection_id', $connection->id)
+            ->delete();
+
         $connection->delete();
 
-        return response()->json(['disconnected' => true]);
+        return response()->json([
+            'disconnected' => true,
+            'revoked' => $revoked,
+        ]);
     }
 
     public function syncConversations(Request $request, int $id, TikTokBusinessMessagingService $messaging)

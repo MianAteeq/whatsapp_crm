@@ -292,6 +292,26 @@ class TikTokBusinessOAuth
         return true;
     }
 
+    public function revokeToken(TikTokBusinessConnection $connection): bool
+    {
+        if (!$connection->access_token || !$this->appConfigured()) {
+            return false;
+        }
+
+        try {
+            $response = Http::asForm()->acceptJson()->withOptions(['allow_redirects' => false])->timeout(10)
+                ->post(self::TIKTOK_API . '/oauth/revoke/', [
+                    'client_key' => config('services.tiktok_business.app_id'),
+                    'client_secret' => config('services.tiktok_business.app_secret'),
+                    'token' => $connection->access_token,
+                ]);
+
+            return $response->successful();
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
     public function verifyAdvertiser(TikTokBusinessConnection $connection): array
     {
         if (!$this->appConfigured()) {
