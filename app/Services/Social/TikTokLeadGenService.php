@@ -40,6 +40,7 @@ class TikTokLeadGenService
         }
 
         $synced = 0;
+        $leadsSynced = 0;
         foreach ($advertisers as $advId) {
             $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
                 ->withHeaders(['Access-Token' => $connection->access_token])
@@ -48,31 +49,65 @@ class TikTokLeadGenService
                     'page_size' => 50,
                 ]);
 
-            if (!$response->successful() || $response->json('code') !== 0) {
-                throw new RuntimeException($response->json('message') ?: 'Failed to retrieve TikTok Instant Forms.', $response->status() ?: 422);
+            if ($response->successful() && $response->json('code') === 0) {
+                $list = (array) ($response->json('data.list') ?? []);
+                foreach ($list as $form) {
+                    $pageId = (string) ($form['page_id'] ?? $form['id'] ?? '');
+                    if ($pageId === '') {
+                        continue;
+                    }
+                    TikTokLeadForm::updateOrCreate(
+                        ['tenant_id' => $tenantId, 'advertiser_id' => (string) $advId, 'page_id' => $pageId],
+                        [
+                            'tiktok_business_connection_id' => $connection->id,
+                            'name' => (string) ($form['title'] ?? $form['name'] ?? ('Form ' . $pageId)),
+                            'status' => strtolower((string) ($form['status'] ?? 'active')),
+                            'fields' => $form['elements'] ?? $form['fields'] ?? null,
+                            'last_synced_at' => now(),
+                        ]
+                    );
+                    $synced++;
+                }
+                continue;
             }
 
-            $list = (array) ($response->json('data.list') ?? []);
-            foreach ($list as $form) {
-                $pageId = (string) ($form['page_id'] ?? $form['id'] ?? '');
-                if ($pageId === '') {
-                    continue;
-                }
-                TikTokLeadForm::updateOrCreate(
+            // /page/get/ requires Creative/Page scope; fall back to /lead/get/ (Lead Management scope)
+            $leadsRes = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
+                ->withHeaders(['Access-Token' => $connection->access_token])
+                ->get(self::BUSINESS_API . '/lead/get/', [
+                    'advertiser_id' => $advId,
+                    'page' => 1,
+                    'page_size' => 50,
+                ]);
+
+            if (!$leadsRes->successful() || $leadsRes->json('code') !== 0) {
+                throw new RuntimeException(
+                    $leadsRes->json('message') ?: ($response->json('message') ?: 'Failed to retrieve TikTok Instant Forms or Leads.'),
+                    $leadsRes->status() ?: 422
+                );
+            }
+
+            $leadRows = (array) ($leadsRes->json('data.list') ?? $leadsRes->json('data.leads') ?? []);
+            foreach ($leadRows as $lead) {
+                $pageId = (string) ($lead['page_id'] ?? 'default_' . $advId);
+                $form = TikTokLeadForm::updateOrCreate(
                     ['tenant_id' => $tenantId, 'advertiser_id' => (string) $advId, 'page_id' => $pageId],
                     [
                         'tiktok_business_connection_id' => $connection->id,
-                        'name' => (string) ($form['title'] ?? $form['name'] ?? ('Form ' . $pageId)),
-                        'status' => strtolower((string) ($form['status'] ?? 'active')),
-                        'fields' => $form['elements'] ?? $form['fields'] ?? null,
+                        'name' => (string) ($lead['page_name'] ?? ('Instant Form ' . $pageId)),
+                        'status' => 'active',
                         'last_synced_at' => now(),
                     ]
                 );
                 $synced++;
+                if (!empty($lead['lead_id']) || !empty($lead['id'])) {
+                    $this->ingestLead($tenantId, $form, (array) $lead, false, (string) $advId, $pageId);
+                    $leadsSynced++;
+                }
             }
         }
 
-        return ['synced' => $synced];
+        return ['synced' => $synced, 'leads_synced' => $leadsSynced];
     }
 
     public function syncLeads(int $tenantId, int $formId): array
