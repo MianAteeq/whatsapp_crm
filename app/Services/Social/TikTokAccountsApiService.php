@@ -47,6 +47,13 @@ class TikTokAccountsApiService
             'videos' => $resolve(['video.list']),
             'comments' => $resolve(['comment.list', 'comment.list.manage']),
             'publishing' => $resolve(['video.publish']),
+            'account_management' => $resolve(['user.info.stats', 'user.info.profile', 'user.info.basic']),
+            'account_media' => $resolve(['video.list']),
+            'comment_management' => $resolve(['comment.list', 'comment.list.manage']),
+            'video_publishing' => $resolve(['video.publish']),
+            'photo_publishing' => $resolve(['video.publish', 'photo.publish']),
+            'post_authorization' => $resolve(['video.publish', 'post.authorize']),
+            'lead_retrieval' => config('services.tiktok_business.leads_approved') ? 'available' : 'pending_app_approval',
         ];
     }
 
@@ -340,6 +347,214 @@ class TikTokAccountsApiService
             'item_id' => $data['item_id'] ?? null,
             'data' => $data,
         ];
+    }
+
+    public function publishPhoto(TikTokBusinessConnection $connection, array $photoUrls, string $caption, array $options = []): array
+    {
+        $this->ensureValidToken($connection);
+
+        $validUrls = array_values(array_filter($photoUrls, fn ($u) => is_string($u) && filter_var($u, FILTER_VALIDATE_URL)));
+        if (empty($validUrls)) {
+            throw new RuntimeException('Photo publishing requires at least one valid publicly accessible photo URL.', 422);
+        }
+
+        $response = $this->request('post', '/business/photo/publish/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'photo_images' => $validUrls,
+            'photo_cover_index' => (int) ($options['cover_index'] ?? 0),
+            'post_info' => [
+                'caption' => mb_substr(trim($caption), 0, 2200),
+                'disable_comment' => !empty($options['disable_comment']),
+                'auto_add_music' => !empty($options['auto_add_music']),
+                'privacy_level' => (string) ($options['privacy_level'] ?? 'PUBLIC_TO_EVERYONE'),
+            ],
+        ]);
+
+        $this->assertOk($response, 'TikTok Accounts API rejected photo publishing.');
+
+        $data = (array) ($response->json('data') ?? []);
+        return [
+            'share_id' => $data['share_id'] ?? $data['item_id'] ?? null,
+            'item_id' => $data['item_id'] ?? null,
+            'data' => $data,
+        ];
+    }
+
+    public function getPublishStatus(TikTokBusinessConnection $connection, string $publishId): array
+    {
+        $this->ensureValidToken($connection);
+
+        $response = $this->request('get', '/business/publish/status/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'publish_id' => $publishId,
+        ]);
+
+        $this->assertOk($response, 'Failed to check TikTok publish status.');
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function getVideoSettings(TikTokBusinessConnection $connection): array
+    {
+        $this->ensureValidToken($connection);
+
+        $response = $this->request('get', '/business/video/settings/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+        ]);
+
+        $this->assertOk($response, 'Failed to retrieve TikTok video publishing settings.');
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function searchLocations(TikTokBusinessConnection $connection, string $keyword): array
+    {
+        $this->ensureValidToken($connection);
+
+        $response = $this->request('get', '/business/publish/location/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'keyword' => trim($keyword),
+        ]);
+
+        $this->assertOk($response, 'Failed to retrieve TikTok publishing locations.');
+        return (array) ($response->json('data.locations') ?? $response->json('data.list') ?? $response->json('data') ?? []);
+    }
+
+    public function getHashtagSuggestions(TikTokBusinessConnection $connection, string $keyword): array
+    {
+        $this->ensureValidToken($connection);
+
+        $response = $this->request('get', '/business/hashtag/suggestion/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'keyword' => trim($keyword),
+        ]);
+
+        $this->assertOk($response, 'Failed to retrieve TikTok hashtag suggestions.');
+        return (array) ($response->json('data.hashtags') ?? $response->json('data.list') ?? $response->json('data') ?? []);
+    }
+
+    public function authorizePost(TikTokBusinessConnection $connection, string $itemId, array $options = []): array
+    {
+        $this->ensureValidToken($connection);
+
+        $response = $this->request('post', '/business/post/authorize/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'item_id' => $itemId,
+        ] + $options);
+
+        $this->assertOk($response, 'Failed to authorize TikTok post.');
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function getPostAuthorizationStatus(TikTokBusinessConnection $connection, string $itemId): array
+    {
+        $this->ensureValidToken($connection);
+
+        $response = $this->request('get', '/business/post/authorize/status/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'item_id' => $itemId,
+        ]);
+
+        $this->assertOk($response, 'Failed to retrieve post authorization status.');
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function deletePostAuthorization(TikTokBusinessConnection $connection, string $itemId): array
+    {
+        $this->ensureValidToken($connection);
+
+        $response = $this->request('post', '/business/post/authorize/delete/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'item_id' => $itemId,
+        ]);
+
+        $this->assertOk($response, 'Failed to delete post authorization.');
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function updatePostAuthorizationSetting(TikTokBusinessConnection $connection, string $itemId, array $settings): array
+    {
+        $this->ensureValidToken($connection);
+
+        $response = $this->request('post', '/business/post/authorize/setting/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'item_id' => $itemId,
+        ] + $settings);
+
+        $this->assertOk($response, 'Failed to update post authorization settings.');
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function listCommentReplies(TikTokBusinessConnection $connection, string $videoId, string $commentId, ?string $cursor = null): array
+    {
+        $this->ensureValidToken($connection);
+
+        $query = [
+            'business_id' => $connection->account_id,
+            'video_id' => $videoId,
+            'comment_id' => $commentId,
+            'max_count' => 30,
+        ];
+        if ($cursor !== null && $cursor !== '') {
+            $query['cursor'] = $cursor;
+        }
+
+        $response = $this->request('get', '/business/comment/reply/list/', $connection->access_token, $query);
+        $this->assertOk($response, 'Failed to retrieve TikTok comment replies.');
+
+        $data = (array) ($response->json('data') ?? []);
+        return [
+            'replies' => (array) ($data['comments'] ?? $data['replies'] ?? $data['list'] ?? []),
+            'cursor' => $data['cursor'] ?? null,
+            'has_more' => (bool) ($data['has_more'] ?? false),
+        ];
+    }
+
+    public function createComment(int $tenantId, TikTokBusinessConnection $connection, string $videoId, string $text): array
+    {
+        $this->ensureValidToken($connection);
+
+        $trimmed = trim($text);
+        if ($trimmed === '') {
+            throw new RuntimeException('Comment text cannot be empty.', 422);
+        }
+
+        $response = $this->request('post', '/business/comment/create/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'video_id' => $videoId,
+            'text' => $trimmed,
+        ]);
+
+        $this->assertOk($response, 'TikTok rejected comment creation.');
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function likeComment(TikTokBusinessConnection $connection, string $videoId, string $commentId, string $action = 'LIKE'): array
+    {
+        $this->ensureValidToken($connection);
+
+        $response = $this->request('post', '/business/comment/like/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'video_id' => $videoId,
+            'comment_id' => $commentId,
+            'action' => strtoupper($action) === 'UNLIKE' ? 'UNLIKE' : 'LIKE',
+        ]);
+
+        $this->assertOk($response, 'TikTok rejected comment like action.');
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function pinComment(TikTokBusinessConnection $connection, string $videoId, string $commentId, string $action = 'PIN'): array
+    {
+        $this->ensureValidToken($connection);
+
+        $response = $this->request('post', '/business/comment/pin/', $connection->access_token, [
+            'business_id' => $connection->account_id,
+            'video_id' => $videoId,
+            'comment_id' => $commentId,
+            'action' => strtoupper($action) === 'UNPIN' ? 'UNPIN' : 'PIN',
+        ]);
+
+        $this->assertOk($response, 'TikTok rejected comment pin action.');
+        return (array) ($response->json('data') ?? []);
     }
 
     private function request(string $method, string $path, #[\SensitiveParameter] string $accessToken, array $params = []): Response

@@ -489,6 +489,387 @@ class TikTokBusinessController extends Controller
         }
     }
 
+    public function publishVideo(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate([
+            'video_url' => ['required', 'url', 'max:2048'],
+            'caption' => ['nullable', 'string', 'max:2200'],
+            'disable_comment' => ['sometimes', 'boolean'],
+            'disable_duet' => ['sometimes', 'boolean'],
+            'disable_stitch' => ['sometimes', 'boolean'],
+        ]);
+
+        try {
+            $result = $accountsApi->publishVideo($conn, $validated['video_url'], (string) ($validated['caption'] ?? ''), $validated);
+            return response()->json(['success' => true, 'data' => $result]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function publishPhoto(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate([
+            'photo_urls' => ['required', 'array', 'min:1', 'max:35'],
+            'photo_urls.*' => ['required', 'url', 'max:2048'],
+            'caption' => ['nullable', 'string', 'max:2200'],
+            'cover_index' => ['sometimes', 'integer', 'min:0'],
+            'disable_comment' => ['sometimes', 'boolean'],
+            'auto_add_music' => ['sometimes', 'boolean'],
+            'privacy_level' => ['sometimes', 'string', 'max:50'],
+        ]);
+
+        try {
+            $result = $accountsApi->publishPhoto($conn, $validated['photo_urls'], (string) ($validated['caption'] ?? ''), $validated);
+            return response()->json(['success' => true, 'data' => $result]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function publishStatus(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate(['publish_id' => ['required', 'string', 'max:191']]);
+        try {
+            return response()->json(['success' => true, 'data' => $accountsApi->getPublishStatus($conn, $validated['publish_id'])]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function videoSettings(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        try {
+            return response()->json(['success' => true, 'data' => $accountsApi->getVideoSettings($conn)]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function searchLocations(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate(['keyword' => ['required', 'string', 'max:100']]);
+        try {
+            return response()->json(['success' => true, 'data' => $accountsApi->searchLocations($conn, $validated['keyword'])]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function hashtagSuggestions(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate(['keyword' => ['required', 'string', 'max:100']]);
+        try {
+            return response()->json(['success' => true, 'data' => $accountsApi->getHashtagSuggestions($conn, $validated['keyword'])]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function authorizePost(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate(['item_id' => ['required', 'string', 'max:191']]);
+        try {
+            return response()->json(['success' => true, 'data' => $accountsApi->authorizePost($conn, $validated['item_id'])]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function postAuthorizationStatus(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate(['item_id' => ['required', 'string', 'max:191']]);
+        try {
+            return response()->json(['success' => true, 'data' => $accountsApi->getPostAuthorizationStatus($conn, $validated['item_id'])]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function deletePostAuthorization(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate(['item_id' => ['required', 'string', 'max:191']]);
+        try {
+            return response()->json(['success' => true, 'data' => $accountsApi->deletePostAuthorization($conn, $validated['item_id'])]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function updatePostAuthorizationSetting(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate([
+            'item_id' => ['required', 'string', 'max:191'],
+            'authorization_code_status' => ['sometimes', 'string', 'max:50'],
+        ]);
+        try {
+            return response()->json(['success' => true, 'data' => $accountsApi->updatePostAuthorizationSetting($conn, $validated['item_id'], $validated)]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function listCommentReplies(Request $request, int $commentId, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $comment = SocialComment::where('tenant_id', $tenantId)
+            ->where('platform', 'tiktok_business')
+            ->findOrFail($commentId);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail((int) ($comment->metadata['tiktok_business_connection_id'] ?? 0));
+
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $accountsApi->listCommentReplies($conn, (string) $comment->post_id, (string) $comment->comment_id, $request->query('cursor')),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function createComment(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate([
+            'video_id' => ['required', 'string', 'max:191'],
+            'text' => ['required', 'string', 'max:150'],
+        ]);
+
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $accountsApi->createComment($tenantId, $conn, $validated['video_id'], $validated['text']),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function likeComment(Request $request, int $commentId, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $comment = SocialComment::where('tenant_id', $tenantId)
+            ->where('platform', 'tiktok_business')
+            ->findOrFail($commentId);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail((int) ($comment->metadata['tiktok_business_connection_id'] ?? 0));
+
+        $validated = $request->validate(['action' => ['sometimes', 'in:LIKE,UNLIKE']]);
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $accountsApi->likeComment($conn, (string) $comment->post_id, (string) $comment->comment_id, $validated['action'] ?? 'LIKE'),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function pinComment(Request $request, int $commentId, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $comment = SocialComment::where('tenant_id', $tenantId)
+            ->where('platform', 'tiktok_business')
+            ->findOrFail($commentId);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail((int) ($comment->metadata['tiktok_business_connection_id'] ?? 0));
+
+        $validated = $request->validate(['action' => ['sometimes', 'in:PIN,UNPIN']]);
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $accountsApi->pinComment($conn, (string) $comment->post_id, (string) $comment->comment_id, $validated['action'] ?? 'PIN'),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function leadFields(Request $request, int $id, TikTokLeadGenService $leadGen)
+    {
+        $validated = $request->validate([
+            'advertiser_id' => ['required', 'string', 'max:64'],
+            'page_id' => ['nullable', 'string', 'max:64'],
+        ]);
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $leadGen->getLeadFields($this->tenant($request), $id, $validated['advertiser_id'], $validated['page_id'] ?? null),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function directLeads(Request $request, int $id, TikTokLeadGenService $leadGen)
+    {
+        $validated = $request->validate([
+            'advertiser_id' => ['required', 'string', 'max:64'],
+            'page_id' => ['nullable', 'string', 'max:64'],
+            'page' => ['sometimes', 'integer', 'min:1'],
+            'page_size' => ['sometimes', 'integer', 'min:1', 'max:100'],
+        ]);
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $leadGen->getDirectLeads(
+                    $this->tenant($request),
+                    $id,
+                    $validated['advertiser_id'],
+                    $validated['page_id'] ?? null,
+                    (int) ($validated['page'] ?? 1),
+                    (int) ($validated['page_size'] ?? 50)
+                ),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function listLeadTasks(Request $request, int $id, TikTokLeadGenService $leadGen)
+    {
+        $validated = $request->validate([
+            'advertiser_id' => ['required', 'string', 'max:64'],
+            'page_id' => ['nullable', 'string', 'max:64'],
+        ]);
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $leadGen->listLeadTasks($this->tenant($request), $id, $validated['advertiser_id'], $validated['page_id'] ?? null),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function createLeadTask(Request $request, int $id, TikTokLeadGenService $leadGen)
+    {
+        $validated = $request->validate([
+            'advertiser_id' => ['required', 'string', 'max:64'],
+            'page_id' => ['required', 'string', 'max:64'],
+            'start_time' => ['nullable', 'string', 'max:64'],
+            'end_time' => ['nullable', 'string', 'max:64'],
+        ]);
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $leadGen->createLeadTask($this->tenant($request), $id, $validated['advertiser_id'], $validated['page_id'], $validated),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function leadTaskStatus(Request $request, int $id, TikTokLeadGenService $leadGen)
+    {
+        $validated = $request->validate([
+            'advertiser_id' => ['required', 'string', 'max:64'],
+            'task_id' => ['required', 'string', 'max:128'],
+        ]);
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $leadGen->getLeadTaskStatus($this->tenant($request), $id, $validated['advertiser_id'], $validated['task_id']),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function downloadLeadTask(Request $request, int $formId, TikTokLeadGenService $leadGen)
+    {
+        $validated = $request->validate(['task_id' => ['required', 'string', 'max:128']]);
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $leadGen->downloadLeadTask($this->tenant($request), $formId, $validated['task_id']),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function listLeadSubmissions(Request $request)
+    {
+        $tenantId = $this->tenant($request);
+        $query = TikTokLeadSubmission::with(['form:id,name,page_id', 'contact:id,name,phone,email'])
+            ->where('tenant_id', $tenantId);
+
+        if ($request->filled('search')) {
+            $s = '%' . trim((string) $request->query('search')) . '%';
+            $query->where(function ($q) use ($s) {
+                $q->where('lead_id', 'like', $s)
+                    ->orWhereHas('contact', fn ($cq) => $cq->where('name', 'like', $s)->orWhere('email', 'like', $s)->orWhere('phone', 'like', $s));
+            });
+        }
+        if ($request->filled('form_id')) {
+            $query->where('tiktok_lead_form_id', (int) $request->query('form_id'));
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => $query->orderByDesc('created_at')->paginate(25),
+        ]);
+    }
+
     private function buildPayload(int $tenantId, TikTokBusinessOAuth $oauth, ?TikTokAccountsApiService $accountsApi = null): array
     {
         $appConfigured = $oauth->appConfigured();

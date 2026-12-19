@@ -145,6 +145,184 @@ class TikTokLeadGenService
         return ['created' => true, 'data' => $lead];
     }
 
+    public function getLeadFields(int $tenantId, int $connectionId, string $advertiserId, ?string $pageId = null): array
+    {
+        $connection = $this->resolveAdvertiserConnection($tenantId, $connectionId);
+        $endpoint = $pageId ? '/page/field/get/' : '/lead/field/get/';
+        $query = ['advertiser_id' => $advertiserId];
+        if ($pageId) {
+            $query['page_id'] = $pageId;
+        }
+
+        $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
+            ->withHeaders(['Access-Token' => $connection->access_token])
+            ->get(self::BUSINESS_API . $endpoint, $query);
+
+        if (!$response->successful() || $response->json('code') !== 0) {
+            throw new RuntimeException($response->json('message') ?: 'Failed to retrieve TikTok lead fields.', $response->status() ?: 422);
+        }
+
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function getDirectLeads(int $tenantId, int $connectionId, string $advertiserId, ?string $pageId = null, int $page = 1, int $pageSize = 50): array
+    {
+        $connection = $this->resolveAdvertiserConnection($tenantId, $connectionId);
+        $query = [
+            'advertiser_id' => $advertiserId,
+            'page' => max(1, $page),
+            'page_size' => max(1, min(100, $pageSize)),
+        ];
+        if ($pageId) {
+            $query['page_id'] = $pageId;
+        }
+
+        $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
+            ->withHeaders(['Access-Token' => $connection->access_token])
+            ->get(self::BUSINESS_API . '/lead/get/', $query);
+
+        if (!$response->successful() || $response->json('code') !== 0) {
+            throw new RuntimeException($response->json('message') ?: 'Failed to retrieve TikTok leads.', $response->status() ?: 422);
+        }
+
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function listLeadTasks(int $tenantId, int $connectionId, string $advertiserId, ?string $pageId = null): array
+    {
+        $connection = $this->resolveAdvertiserConnection($tenantId, $connectionId);
+        $query = ['advertiser_id' => $advertiserId];
+        if ($pageId) {
+            $query['page_id'] = $pageId;
+        }
+
+        $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
+            ->withHeaders(['Access-Token' => $connection->access_token])
+            ->get(self::BUSINESS_API . '/page/lead/task/', $query);
+
+        if (!$response->successful() || $response->json('code') !== 0) {
+            throw new RuntimeException($response->json('message') ?: 'Failed to list lead download tasks.', $response->status() ?: 422);
+        }
+
+        return (array) ($response->json('data.list') ?? $response->json('data') ?? []);
+    }
+
+    public function createLeadTask(int $tenantId, int $connectionId, string $advertiserId, string $pageId, array $filters = []): array
+    {
+        $connection = $this->resolveAdvertiserConnection($tenantId, $connectionId);
+
+        $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
+            ->withHeaders(['Access-Token' => $connection->access_token])
+            ->post(self::BUSINESS_API . '/page/lead/task/create/', array_filter([
+                'advertiser_id' => $advertiserId,
+                'page_id' => $pageId,
+                'start_time' => $filters['start_time'] ?? null,
+                'end_time' => $filters['end_time'] ?? null,
+            ], fn ($v) => $v !== null && $v !== ''));
+
+        if (!$response->successful() || $response->json('code') !== 0) {
+            throw new RuntimeException($response->json('message') ?: 'Failed to create TikTok lead download task.', $response->status() ?: 422);
+        }
+
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function getLeadTaskStatus(int $tenantId, int $connectionId, string $advertiserId, string $taskId): array
+    {
+        $connection = $this->resolveAdvertiserConnection($tenantId, $connectionId);
+
+        $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
+            ->withHeaders(['Access-Token' => $connection->access_token])
+            ->get(self::BUSINESS_API . '/page/lead/task/get/', [
+                'advertiser_id' => $advertiserId,
+                'task_id' => $taskId,
+            ]);
+
+        if (!$response->successful() || $response->json('code') !== 0) {
+            throw new RuntimeException($response->json('message') ?: 'Failed to check lead download task status.', $response->status() ?: 422);
+        }
+
+        return (array) ($response->json('data') ?? []);
+    }
+
+    public function downloadLeadTask(int $tenantId, int $formId, string $taskId): array
+    {
+        $form = TikTokLeadForm::where('tenant_id', $tenantId)->findOrFail($formId);
+        $connection = $this->resolveAdvertiserConnection($tenantId, $form->tiktok_business_connection_id);
+
+        $response = Http::withOptions(['allow_redirects' => false])->timeout(30)
+            ->withHeaders(['Access-Token' => $connection->access_token])
+            ->get(self::BUSINESS_API . '/page/lead/task/download/', [
+                'advertiser_id' => $form->advertiser_id,
+                'task_id' => $taskId,
+            ]);
+
+        if (!$response->successful()) {
+            throw new RuntimeException('Failed to download TikTok lead task payload.', $response->status() ?: 422);
+        }
+
+        $leads = [];
+        $json = json_decode($response->body(), true);
+        if (is_array($json)) {
+            if (isset($json['code']) && $json['code'] !== 0) {
+                throw new RuntimeException($json['message'] ?: 'TikTok rejected lead task download.', 422);
+            }
+            $leads = (array) ($json['data']['list'] ?? $json['data']['leads'] ?? $json['list'] ?? []);
+        } else {
+            // Parse CSV rows returned by TikTok /page/lead/task/download/
+            $lines = array_values(array_filter(preg_split("/\r\n|\n|\r/", trim($response->body()))));
+            if (count($lines) > 1) {
+                $headers = str_getcsv(array_shift($lines));
+                foreach ($lines as $line) {
+                    $row = str_getcsv($line);
+                    if (count($row) !== count($headers)) {
+                        continue;
+                    }
+                    $assoc = array_combine($headers, $row);
+                    $fieldData = [];
+                    foreach ($assoc as $k => $v) {
+                        $fieldData[] = ['field_name' => $k, 'field_value' => $v];
+                    }
+                    $leads[] = [
+                        'lead_id' => $assoc['lead_id'] ?? $assoc['id'] ?? sha1($line),
+                        'advertiser_id' => $assoc['advertiser_id'] ?? $form->advertiser_id,
+                        'page_id' => $assoc['page_id'] ?? $form->page_id,
+                        'campaign_id' => $assoc['campaign_id'] ?? null,
+                        'ad_id' => $assoc['ad_id'] ?? null,
+                        'create_time' => $assoc['create_time'] ?? null,
+                        'field_data' => $fieldData,
+                    ];
+                }
+            }
+        }
+
+        $created = 0;
+        $duplicates = 0;
+        foreach ($leads as $lead) {
+            $result = $this->ingestLead($tenantId, $form, (array) $lead, false);
+            if ($result['duplicate']) {
+                $duplicates++;
+            } else {
+                $created++;
+            }
+        }
+
+        return ['created' => $created, 'duplicates' => $duplicates, 'total' => count($leads)];
+    }
+
+    private function resolveAdvertiserConnection(int $tenantId, int $connectionId): TikTokBusinessConnection
+    {
+        $connection = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'advertiser')
+            ->findOrFail($connectionId);
+
+        if (!$connection->access_token) {
+            throw new RuntimeException('Advertiser token missing. Re-authorize your TikTok Advertiser account.', 401);
+        }
+
+        return $connection;
+    }
+
     public function handleWebhook(array $payload, ?string $signature, string $rawBody): array
     {
         $secret = config('services.tiktok_business.webhook_secret');
@@ -218,11 +396,11 @@ class TikTokLeadGenService
                     'name' => mb_substr((string) $name, 0, 255),
                     'phone' => (string) ($phone ?? ''),
                     'email' => $email,
-                    'notes' => 'Source: TikTok Lead Generation',
+                    'notes' => 'Source: TikTok Lead Ads',
                 ]);
             }
 
-            $tag = Tag::firstOrCreate(['tenant_id' => $tenantId, 'name' => 'TikTok Lead']);
+            $tag = Tag::firstOrCreate(['tenant_id' => $tenantId, 'name' => 'TikTok Lead Ads']);
             $contact->tags()->syncWithoutDetaching([$tag->id]);
 
             $submission = TikTokLeadSubmission::create([
