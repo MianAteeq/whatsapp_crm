@@ -131,7 +131,7 @@ class TikTokBusinessOAuth
 
     public function connectMessagingAccount(int $tenantId, #[\SensitiveParameter] string $code, ?int $connectionId = null): TikTokBusinessConnection
     {
-        $response = Http::asForm()->acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
+        $response = Http::asJson()->acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
             ->post(self::BUSINESS_API . '/tt_user/oauth2/token/', [
                 'client_id' => config('services.tiktok_business.app_id'),
                 'client_secret' => config('services.tiktok_business.app_secret'),
@@ -185,7 +185,7 @@ class TikTokBusinessOAuth
 
     public function connectAccountsApi(int $tenantId, #[\SensitiveParameter] string $code, ?int $connectionId = null): TikTokBusinessConnection
     {
-        $response = Http::asForm()->acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
+        $response = Http::asJson()->acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
             ->post(self::BUSINESS_API . '/tt_user/oauth2/token/', [
                 'client_id' => config('services.tiktok_business.app_id'),
                 'client_secret' => config('services.tiktok_business.app_secret'),
@@ -251,7 +251,7 @@ class TikTokBusinessOAuth
             return false;
         }
 
-        $response = Http::asForm()->acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
+        $response = Http::asJson()->acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
             ->post(self::BUSINESS_API . '/tt_user/oauth2/token/', [
                 'client_id' => config('services.tiktok_business.app_id'),
                 'client_secret' => config('services.tiktok_business.app_secret'),
