@@ -290,7 +290,10 @@ class TikTokBusinessController extends Controller
         try {
             return response()->json($accountsApi->getAccountInsights($connection, $startDate, $endDate));
         } catch (RuntimeException $e) {
-            abort($e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422, $e->getMessage());
+            return response()->json(
+                ['success' => false, 'message' => $e->getMessage()],
+                $e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422
+            );
         }
     }
 
@@ -308,7 +311,10 @@ class TikTokBusinessController extends Controller
         try {
             return response()->json($accountsApi->listVideos($connection, $validated['cursor'] ?? null, (int) ($validated['max_count'] ?? 20)));
         } catch (RuntimeException $e) {
-            abort($e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422, $e->getMessage());
+            return response()->json(
+                ['success' => false, 'message' => $e->getMessage()],
+                $e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422
+            );
         }
     }
 

@@ -61,6 +61,14 @@ class TikTokAccountsApiService
     {
         $this->ensureValidToken($connection);
 
+        $maxEnd = Carbon::yesterday('UTC')->toDateString();
+        if ($endDate > $maxEnd) {
+            $endDate = $maxEnd;
+        }
+        if ($startDate > $endDate) {
+            $startDate = Carbon::parse($endDate)->subDays(29)->toDateString();
+        }
+
         $cacheKey = sprintf('tt_accounts_insights:%d:%d:%s:%s', $connection->tenant_id, $connection->id, $startDate, $endDate);
 
         return Cache::remember($cacheKey, now()->addMinutes(5), function () use ($connection, $startDate, $endDate) {
@@ -145,8 +153,9 @@ class TikTokAccountsApiService
 
     public function syncAccountAnalytics(int $tenantId, TikTokBusinessConnection $connection, int $days = 30): array
     {
-        $end = Carbon::today()->toDateString();
-        $start = Carbon::today()->subDays(max(1, min(60, $days)) - 1)->toDateString();
+        $endCarbon = Carbon::yesterday('UTC');
+        $end = $endCarbon->toDateString();
+        $start = $endCarbon->copy()->subDays(max(1, min(60, $days)) - 1)->toDateString();
 
         $insights = $this->getAccountInsights($connection, $start, $end);
         $followers = (int) ($insights['profile']['followers_count'] ?? 0);
