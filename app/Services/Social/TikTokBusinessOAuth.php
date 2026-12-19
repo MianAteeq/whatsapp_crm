@@ -135,7 +135,7 @@ class TikTokBusinessOAuth
             ->post(self::BUSINESS_API . '/tt_user/oauth2/token/', [
                 'client_id' => config('services.tiktok_business.app_id'),
                 'client_secret' => config('services.tiktok_business.app_secret'),
-                'code' => $code,
+                'auth_code' => $code,
                 'grant_type' => 'authorization_code',
                 'redirect_uri' => config('services.tiktok_business.messaging_redirect_uri'),
             ]);
@@ -189,7 +189,7 @@ class TikTokBusinessOAuth
             ->post(self::BUSINESS_API . '/tt_user/oauth2/token/', [
                 'client_id' => config('services.tiktok_business.app_id'),
                 'client_secret' => config('services.tiktok_business.app_secret'),
-                'code' => $code,
+                'auth_code' => $code,
                 'grant_type' => 'authorization_code',
                 'redirect_uri' => config('services.tiktok_business.accounts_redirect_uri'),
             ]);
