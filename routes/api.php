@@ -682,6 +682,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/tiktok-business/messaging/{id}/sync', [TikTokBusinessController::class, 'syncConversations'])->whereNumber('id')->middleware('throttle:10,1');
         Route::post('/tiktok-business/messaging/{id}/send', [TikTokBusinessController::class, 'sendMessage'])->whereNumber('id')->middleware('throttle:20,1');
         Route::post('/tiktok-business/leads/{id}/forms/sync', [TikTokBusinessController::class, 'syncForms'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::post('/tiktok-business/leads/{id}/forms/add', [TikTokBusinessController::class, 'addLeadForm'])->whereNumber('id')->middleware('throttle:10,1');
         Route::post('/tiktok-business/leads/forms/{formId}/sync', [TikTokBusinessController::class, 'syncLeads'])->whereNumber('formId')->middleware('throttle:10,1');
         Route::post('/tiktok-business/leads/forms/{formId}/test-lead', [TikTokBusinessController::class, 'createTestLead'])->whereNumber('formId')->middleware('throttle:10,1');
         Route::get('/tiktok-business/leads/{id}/fields', [TikTokBusinessController::class, 'leadFields'])->whereNumber('id');

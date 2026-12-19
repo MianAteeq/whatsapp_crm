@@ -865,6 +865,20 @@ class TikTokBusinessController extends Controller
         }
     }
 
+    public function addLeadForm(Request $request, int $id, TikTokLeadGenService $leadGen)
+    {
+        $validated = $request->validate([
+            'page_id' => ['required', 'string', 'max:64'],
+            'name' => ['nullable', 'string', 'max:191'],
+        ]);
+        try {
+            $form = $leadGen->registerFormByPageId($this->tenant($request), $id, $validated['page_id'], $validated['name'] ?? null);
+            return response()->json(['success' => true, 'data' => $form]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
     public function listLeadSubmissions(Request $request)
     {
         $tenantId = $this->tenant($request);

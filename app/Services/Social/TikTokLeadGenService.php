@@ -71,44 +71,76 @@ class TikTokLeadGenService
                 continue;
             }
 
-            // /page/get/ requires Creative/Page scope; fall back to /lead/get/ (Lead Management scope)
-            $leadsRes = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
-                ->withHeaders(['Access-Token' => $connection->access_token])
-                ->get(self::BUSINESS_API . '/lead/get/', [
-                    'advertiser_id' => $advId,
-                    'lead_source' => 'INSTANT_FORM',
-                    'page' => 1,
-                    'page_size' => 50,
-                ]);
+            // /page/get/ requires Creative/Page scope; fall back to syncing any already-known forms via /lead/get/
+            $knownForms = TikTokLeadForm::where('tenant_id', $tenantId)
+                ->where('advertiser_id', (string) $advId)
+                ->get();
 
-            if (!$leadsRes->successful() || $leadsRes->json('code') !== 0) {
+            if ($knownForms->isEmpty()) {
                 throw new RuntimeException(
-                    $leadsRes->json('message') ?: ($response->json('message') ?: 'Failed to retrieve TikTok Instant Forms or Leads.'),
-                    $leadsRes->status() ?: 422
+                    'TikTok denied /page/get/ (requires Instant Page scope). Use "Add Form ID" with your TikTok Instant Form Page ID to sync leads.',
+                    422
                 );
             }
 
-            $leadRows = (array) ($leadsRes->json('data.list') ?? $leadsRes->json('data.leads') ?? []);
-            foreach ($leadRows as $lead) {
-                $pageId = (string) ($lead['page_id'] ?? 'default_' . $advId);
-                $form = TikTokLeadForm::updateOrCreate(
-                    ['tenant_id' => $tenantId, 'advertiser_id' => (string) $advId, 'page_id' => $pageId],
-                    [
-                        'tiktok_business_connection_id' => $connection->id,
-                        'name' => (string) ($lead['page_name'] ?? ('Instant Form ' . $pageId)),
-                        'status' => 'active',
-                        'last_synced_at' => now(),
-                    ]
-                );
-                $synced++;
-                if (!empty($lead['lead_id']) || !empty($lead['id'])) {
-                    $this->ingestLead($tenantId, $form, (array) $lead, false, (string) $advId, $pageId);
-                    $leadsSynced++;
+            foreach ($knownForms as $form) {
+                $leadsRes = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
+                    ->withHeaders(['Access-Token' => $connection->access_token])
+                    ->get(self::BUSINESS_API . '/lead/get/', [
+                        'advertiser_id' => $advId,
+                        'lead_source' => 'INSTANT_FORM',
+                        'page_id' => $form->page_id,
+                        'page' => 1,
+                        'page_size' => 50,
+                    ]);
+
+                if ($leadsRes->successful() && $leadsRes->json('code') === 0) {
+                    $form->update(['last_synced_at' => now()]);
+                    $synced++;
+                    $leadRows = (array) ($leadsRes->json('data.list') ?? $leadsRes->json('data.leads') ?? []);
+                    foreach ($leadRows as $lead) {
+                        if (!empty($lead['lead_id']) || !empty($lead['id'])) {
+                            $this->ingestLead($tenantId, $form, (array) $lead, false, (string) $advId, $form->page_id);
+                            $leadsSynced++;
+                        }
+                    }
                 }
             }
         }
 
         return ['synced' => $synced, 'leads_synced' => $leadsSynced];
+    }
+
+    public function registerFormByPageId(int $tenantId, int $connectionId, string $pageId, ?string $name = null): TikTokLeadForm
+    {
+        $connection = $this->resolveAdvertiserConnection($tenantId, $connectionId);
+        $advertisers = (array) ($connection->advertiser_ids ?? []);
+        if (empty($advertisers)) {
+            $verified = $this->oauth->verifyAdvertiser($connection);
+            $advertisers = (array) ($verified['advertiser_ids'] ?? []);
+        }
+        $advId = (string) ($advertisers[0] ?? '');
+        if ($advId === '') {
+            throw new RuntimeException('No authorized TikTok Advertiser account found.', 422);
+        }
+
+        $fieldsData = null;
+        try {
+            $fieldsData = $this->getLeadFields($tenantId, $connectionId, $advId, $pageId);
+        } catch (RuntimeException) {
+            // Allow registering the form even if /page/field/get/ returns empty
+        }
+
+        return TikTokLeadForm::updateOrCreate(
+            ['tenant_id' => $tenantId, 'advertiser_id' => $advId, 'page_id' => trim($pageId)],
+            [
+                'tiktok_business_connection_id' => $connection->id,
+                'name' => $name && trim($name) !== '' ? trim($name) : ('Instant Form ' . trim($pageId)),
+                'status' => 'active',
+                'fields' => $fieldsData,
+                'last_synced_at' => now(),
+            ]
+        );
     }
 
     public function syncLeads(int $tenantId, int $formId): array
