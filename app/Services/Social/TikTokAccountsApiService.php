@@ -76,7 +76,11 @@ class TikTokAccountsApiService
                     'following_count',
                     'total_likes',
                     'videos_count',
-                    'metrics',
+                    'video_views',
+                    'likes',
+                    'comments',
+                    'shares',
+                    'profile_views',
                 ]),
             ]);
 
