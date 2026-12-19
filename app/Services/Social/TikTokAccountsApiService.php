@@ -141,6 +141,19 @@ class TikTokAccountsApiService
         }
 
         $response = $this->request('get', '/business/video/list/', $connection->access_token, $query);
+
+        // If full engagement fields are rejected due to scope/account-type limits, retry with basic video fields
+        if ($response->status() === 403 || in_array($response->json('code'), [40001, 40002, 40301], true)) {
+            $query['fields'] = json_encode([
+                'item_id',
+                'caption',
+                'create_time',
+                'share_url',
+                'thumbnail_url',
+            ]);
+            $response = $this->request('get', '/business/video/list/', $connection->access_token, $query);
+        }
+
         $this->assertOk($response, 'Failed to retrieve TikTok videos.');
 
         $data = (array) ($response->json('data') ?? []);
