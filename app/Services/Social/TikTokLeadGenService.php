@@ -76,6 +76,7 @@ class TikTokLeadGenService
                 ->withHeaders(['Access-Token' => $connection->access_token])
                 ->get(self::BUSINESS_API . '/lead/get/', [
                     'advertiser_id' => $advId,
+                    'lead_source' => 'INSTANT_FORM',
                     'page' => 1,
                     'page_size' => 50,
                 ]);
@@ -205,6 +206,7 @@ class TikTokLeadGenService
         $connection = $this->resolveAdvertiserConnection($tenantId, $connectionId);
         $query = [
             'advertiser_id' => $advertiserId,
+            'lead_source' => 'INSTANT_FORM',
             'page' => max(1, $page),
             'page_size' => max(1, min(100, $pageSize)),
         ];
