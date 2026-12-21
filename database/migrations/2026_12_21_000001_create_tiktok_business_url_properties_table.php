@@ -10,8 +10,10 @@ return new class extends Migration {
         Schema::create('tiktok_business_url_properties', function (Blueprint $table) {
             $table->id();
             $table->unsignedBigInteger('tenant_id')->index();
-            $table->foreignId('tiktok_business_connection_id')
-                ->constrained('tiktok_business_connections')
+            $table->unsignedBigInteger('tiktok_business_connection_id');
+            $table->foreign('tiktok_business_connection_id', 'tt_biz_url_prop_conn_fk')
+                ->references('id')
+                ->on('tiktok_business_connections')
                 ->cascadeOnDelete();
             $table->string('business_id', 191)->index();
             $table->string('host', 255);
