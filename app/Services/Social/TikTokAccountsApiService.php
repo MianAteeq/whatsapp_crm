@@ -369,6 +369,8 @@ class TikTokAccountsApiService
             'disable_comment' => !empty($options['disable_comment']),
             'disable_duet' => !empty($options['disable_duet']),
             'disable_stitch' => !empty($options['disable_stitch']),
+            'is_brand_organic' => !empty($options['is_brand_organic']),
+            'is_branded_content' => !empty($options['is_branded_content']),
         ];
 
         $response = $this->request('post', '/business/video/publish/', $connection->access_token, [
@@ -405,6 +407,8 @@ class TikTokAccountsApiService
                 'disable_comment' => !empty($options['disable_comment']),
                 'auto_add_music' => !empty($options['auto_add_music']),
                 'privacy_level' => (string) ($options['privacy_level'] ?? 'PUBLIC_TO_EVERYONE'),
+                'is_brand_organic' => !empty($options['is_brand_organic']),
+                'is_branded_content' => !empty($options['is_branded_content']),
             ],
         ]);
 
