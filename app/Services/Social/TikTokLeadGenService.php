@@ -178,16 +178,24 @@ class TikTokLeadGenService
             throw new RuntimeException('Advertiser token missing. Re-authorize your TikTok Advertiser account.', 401);
         }
 
-        $endpoint = config('services.tiktok_business.sandbox')
+        $isSandbox = (bool) config('services.tiktok_business.sandbox');
+        $endpoint = $isSandbox
             ? self::BUSINESS_API . '/page/lead/mock/get/'
-            : self::BUSINESS_API . '/page/lead/get/';
+            : self::BUSINESS_API . '/lead/get/';
+
+        $query = [
+            'advertiser_id' => $form->advertiser_id,
+            'page_id' => $form->page_id,
+        ];
+        if (!$isSandbox) {
+            $query['lead_source'] = 'INSTANT_FORM';
+            $query['page'] = 1;
+            $query['page_size'] = 100;
+        }
 
         $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
             ->withHeaders(['Access-Token' => $connection->access_token])
-            ->get($endpoint, [
-                'advertiser_id' => $form->advertiser_id,
-                'page_id' => $form->page_id,
-            ]);
+            ->get($endpoint, $query);
 
         if (!$response->successful() || $response->json('code') !== 0) {
             throw new RuntimeException($response->json('message') ?: 'Failed to retrieve TikTok leads.', $response->status() ?: 422);
