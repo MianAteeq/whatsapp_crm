@@ -148,17 +148,49 @@ class SocialPublishService
                     throw new Exception('TikTok Accounts API connection is missing or requires authorization.');
                 }
 
+                $rawOptions = (array) ($target->post?->options ?? []);
+                $ttOpts = (array) ($rawOptions['tiktok_business'] ?? $rawOptions['tiktok'] ?? $rawOptions);
+                $mappedOptions = [
+                    'disable_comment' => isset($ttOpts['disable_comment'])
+                        ? (bool) $ttOpts['disable_comment']
+                        : (isset($ttOpts['comment']) ? !$ttOpts['comment'] : false),
+                    'disable_duet' => isset($ttOpts['disable_duet'])
+                        ? (bool) $ttOpts['disable_duet']
+                        : (isset($ttOpts['duet']) ? !$ttOpts['duet'] : false),
+                    'disable_stitch' => isset($ttOpts['disable_stitch'])
+                        ? (bool) $ttOpts['disable_stitch']
+                        : (isset($ttOpts['stitch']) ? !$ttOpts['stitch'] : false),
+                    'auto_add_music' => !empty($ttOpts['auto_add_music']),
+                    'privacy_level' => (string) ($ttOpts['privacy_level'] ?? 'PUBLIC_TO_EVERYONE'),
+                ];
+
+                $ttService = app(TikTokAccountsApiService::class);
                 $video = collect($mediaItems)->firstWhere('media_type', 'video');
-                if (!$video || empty($video['url'])) {
-                    throw new Exception('TikTok video publishing requires an attached MP4/MOV/WebM video.');
+                if ($video && !empty($video['url'])) {
+                    $ttRes = $ttService->publishVideo(
+                        $ttConn,
+                        (string) $video['url'],
+                        (string) ($caption ?? ''),
+                        $mappedOptions
+                    );
+                } else {
+                    $photoUrls = collect($mediaItems)
+                        ->where('media_type', 'image')
+                        ->pluck('url')
+                        ->filter()
+                        ->values()
+                        ->all();
+                    if (empty($photoUrls)) {
+                        throw new Exception('TikTok Business publishing requires an attached video or image.');
+                    }
+                    $ttRes = $ttService->publishPhoto(
+                        $ttConn,
+                        $photoUrls,
+                        (string) ($caption ?? ''),
+                        $mappedOptions
+                    );
                 }
 
-                $ttRes = app(TikTokAccountsApiService::class)->publishVideo(
-                    $ttConn,
-                    (string) $video['url'],
-                    (string) ($caption ?? ''),
-                    (array) ($target->post?->options ?? [])
-                );
                 $platformPostId = $ttRes['item_id'] ?? $ttRes['share_id'] ?? null;
                 $platformPostUrl = $ttConn->username ? "https://www.tiktok.com/@{$ttConn->username}" : 'https://www.tiktok.com';
             } elseif ($target->platform === 'tiktok') {
