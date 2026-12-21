@@ -9,6 +9,7 @@ use Carbon\Carbon;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 
 class TikTokAccountsApiService
@@ -358,10 +359,8 @@ class TikTokAccountsApiService
     public function publishVideo(TikTokBusinessConnection $connection, string $videoUrl, string $caption, array $options = []): array
     {
         $this->ensureValidToken($connection);
-
-        if (!filter_var($videoUrl, FILTER_VALIDATE_URL)) {
-            throw new RuntimeException('TikTok publishing requires a valid publicly accessible video URL.', 422);
-        }
+        $this->validatePublicMediaUrl($videoUrl, 'video');
+        $mediaHost = (string) (parse_url($videoUrl, PHP_URL_HOST) ?? '');
 
         $cleanCaption = mb_substr(trim($caption), 0, 2200);
         $postInfo = [
@@ -379,7 +378,11 @@ class TikTokAccountsApiService
             'post_info' => $postInfo,
         ]);
 
-        $this->assertOk($response, 'TikTok Accounts API rejected video publishing.');
+        $this->assertOk($response, 'TikTok Accounts API rejected video publishing.', [
+            'endpoint' => '/business/video/publish/',
+            'transfer_method' => 'PULL_FROM_URL',
+            'media_host' => $mediaHost,
+        ]);
 
         $data = (array) ($response->json('data') ?? []);
         return [
@@ -393,10 +396,14 @@ class TikTokAccountsApiService
     {
         $this->ensureValidToken($connection);
 
-        $validUrls = array_values(array_filter($photoUrls, fn ($u) => is_string($u) && filter_var($u, FILTER_VALIDATE_URL)));
+        $validUrls = array_values(array_filter($photoUrls, fn ($u) => is_string($u) && trim($u) !== ''));
         if (empty($validUrls)) {
             throw new RuntimeException('Photo publishing requires at least one valid publicly accessible photo URL.', 422);
         }
+        foreach ($validUrls as $photoUrl) {
+            $this->validatePublicMediaUrl($photoUrl, 'photo');
+        }
+        $mediaHost = (string) (parse_url($validUrls[0], PHP_URL_HOST) ?? '');
 
         $response = $this->request('post', '/business/photo/publish/', $connection->access_token, [
             'business_id' => $connection->account_id,
@@ -412,7 +419,11 @@ class TikTokAccountsApiService
             ],
         ]);
 
-        $this->assertOk($response, 'TikTok Accounts API rejected photo publishing.');
+        $this->assertOk($response, 'TikTok Accounts API rejected photo publishing.', [
+            'endpoint' => '/business/photo/publish/',
+            'transfer_method' => 'PULL_FROM_URL',
+            'media_host' => $mediaHost,
+        ]);
 
         $data = (array) ($response->json('data') ?? []);
         return [
@@ -611,9 +622,47 @@ class TikTokAccountsApiService
         return $method === 'post' ? $client->post($url, $params) : $client->get($url, $params);
     }
 
-    private function assertOk(Response $response, string $fallbackMessage): void
+    private function validatePublicMediaUrl(string $url, string $kind = 'media'): void
+    {
+        if (!filter_var($url, FILTER_VALIDATE_URL)) {
+            throw new RuntimeException("TikTok Business {$kind} publishing requires a valid publicly accessible HTTPS URL.", 422);
+        }
+
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+        if ($scheme !== 'https' || $host === '' || in_array($host, ['localhost', '127.0.0.1', '::1'], true)) {
+            Log::warning('[TikTokAccountsApi] Media URL failed public HTTPS validation', [
+                'transfer_method' => 'PULL_FROM_URL',
+                'media_host' => $host ?: null,
+                'scheme' => $scheme ?: null,
+            ]);
+            throw new RuntimeException(
+                "TikTok Business {$kind} publishing requires a publicly reachable HTTPS URL (host: " . ($host ?: 'unknown') . ').',
+                422
+            );
+        }
+    }
+
+    private function assertOk(Response $response, string $fallbackMessage, array $context = []): void
     {
         $code = $response->json('code');
+        $message = (string) ($response->json('message') ?? '');
+        $requestId = $response->json('request_id') ?: $response->header('x-tt-logid') ?: null;
+
+        if ($response->successful() && ($code === null || $code === 0)) {
+            return;
+        }
+
+        Log::warning('[TikTokAccountsApi] API error', array_filter([
+            'http_status' => $response->status(),
+            'tiktok_code' => $code,
+            'tiktok_message' => $message ?: $fallbackMessage,
+            'request_id' => $requestId,
+            'endpoint' => $context['endpoint'] ?? null,
+            'transfer_method' => $context['transfer_method'] ?? null,
+            'media_host' => $context['media_host'] ?? null,
+        ], fn ($v) => $v !== null && $v !== ''));
+
         if ($response->status() === 429) {
             throw new RuntimeException('TikTok API rate limit reached. Please retry shortly.', 429);
         }
@@ -621,11 +670,15 @@ class TikTokAccountsApiService
             throw new RuntimeException('TikTok Accounts API token expired or was revoked. Re-authorize your account.', 401);
         }
         if ($response->status() === 403 || in_array($code, [40001, 40002, 40301], true)) {
-            throw new RuntimeException($response->json('message') ?: 'TikTok Accounts API permission missing or pending app approval.', 403);
+            throw new RuntimeException($message ?: 'TikTok Accounts API permission missing or pending app approval.', 403);
         }
-        if (!$response->successful() || ($code !== null && $code !== 0)) {
-            throw new RuntimeException($response->json('message') ?: $fallbackMessage, $response->status() ?: 422);
+
+        if ($message !== '' && (str_contains(strtolower($message), 'pull_from_url') || str_contains(strtolower($message), 'ownership'))) {
+            $hostNote = !empty($context['media_host']) ? " Verify domain \"{$context['media_host']}\" in your TikTok Developer Portal." : '';
+            throw new RuntimeException($message . $hostNote, $response->status() ?: 422);
         }
+
+        throw new RuntimeException($message ?: $fallbackMessage, $response->status() ?: 422);
     }
 
     private function ensureValidToken(TikTokBusinessConnection $connection): void

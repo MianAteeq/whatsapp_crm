@@ -716,6 +716,58 @@ class TikTokBusinessTest extends TestCase
             ->assertJsonCount(0, 'posts');
     }
 
+    public function test_accounts_api_publish_validates_https_url_and_logs_pull_from_url_error_without_leaking_token(): void
+    {
+        $user = $this->user();
+        $secretToken = 'super-secret-tt-access-token-123';
+
+        $conn = TikTokBusinessConnection::create([
+            'tenant_id' => $user->tenant_id,
+            'connection_type' => 'accounts_api',
+            'account_id' => 'tt-biz-pub-1',
+            'name' => 'ThrobTech',
+            'access_token' => $secretToken,
+            'granted_scopes' => ['video.publish'],
+            'status' => 'connected',
+        ]);
+
+        // Rejects non-HTTPS or localhost media URLs before calling TikTok
+        $this->actingAs($user, 'sanctum')->postJson(self::API . '/accounts/' . $conn->id . '/publish/video', [
+            'video_url' => 'http://localhost/storage/social/test.mp4',
+            'caption' => 'Test',
+        ])->assertStatus(422);
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/business/video/publish/*' => Http::response([
+                'code' => 40002,
+                'message' => 'Please review our URL ownership verification rules at https://developers.tiktok.com/doc/content-posting-api-media-transfer-guide/#pull_from_url.',
+                'request_id' => '20261221173000ABCDEF',
+            ], 400),
+        ]);
+
+        \Illuminate\Support\Facades\Log::spy();
+
+        $res = $this->actingAs($user, 'sanctum')->postJson(self::API . '/accounts/' . $conn->id . '/publish/video', [
+            'video_url' => 'https://crm.throbtech.com/storage/social/1/2026/12/demo.mp4',
+            'caption' => 'Launch video',
+        ]);
+
+        $res->assertStatus(400);
+        $this->assertStringContainsString('crm.throbtech.com', $res->json('message'));
+
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('warning')
+            ->once()
+            ->withArgs(function (string $msg, array $ctx) use ($secretToken): bool {
+                $serialized = json_encode($ctx);
+                return $msg === '[TikTokAccountsApi] API error'
+                    && ($ctx['transfer_method'] ?? null) === 'PULL_FROM_URL'
+                    && ($ctx['media_host'] ?? null) === 'crm.throbtech.com'
+                    && ($ctx['request_id'] ?? null) === '20261221173000ABCDEF'
+                    && ($ctx['tiktok_code'] ?? null) === 40002
+                    && !str_contains((string) $serialized, $secretToken);
+            });
+    }
+
     private function user(): User
     {
         $tenant = DB::table('tenants')->insertGetId(['name' => 'Test Tenant']);
