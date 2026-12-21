@@ -71,14 +71,40 @@ class TikTokLeadGenService
                 continue;
             }
 
-            // /page/get/ requires Creative/Page scope; fall back to syncing any already-known forms via /lead/get/
+            // /page/get/ requires Instant Page scope; try discovering page_ids from existing lead tasks (Lead Management scope)
+            $tasksRes = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
+                ->withHeaders(['Access-Token' => $connection->access_token])
+                ->get(self::BUSINESS_API . '/page/lead/task/', [
+                    'advertiser_id' => $advId,
+                ]);
+
+            if ($tasksRes->successful() && $tasksRes->json('code') === 0) {
+                $taskList = (array) ($tasksRes->json('data.list') ?? $tasksRes->json('data') ?? []);
+                foreach ($taskList as $task) {
+                    $pageId = (string) ($task['page_id'] ?? '');
+                    if ($pageId === '') {
+                        continue;
+                    }
+                    TikTokLeadForm::firstOrCreate(
+                        ['tenant_id' => $tenantId, 'advertiser_id' => (string) $advId, 'page_id' => $pageId],
+                        [
+                            'tiktok_business_connection_id' => $connection->id,
+                            'name' => (string) ($task['page_name'] ?? ('Instant Form ' . $pageId)),
+                            'status' => 'active',
+                            'last_synced_at' => now(),
+                        ]
+                    );
+                }
+            }
+
+            // Fall back to syncing any already-known forms via /lead/get/
             $knownForms = TikTokLeadForm::where('tenant_id', $tenantId)
                 ->where('advertiser_id', (string) $advId)
                 ->get();
 
             if ($knownForms->isEmpty()) {
                 throw new RuntimeException(
-                    'TikTok denied /page/get/ (requires Instant Page scope). Use "Add Form ID" with your TikTok Instant Form Page ID to sync leads.',
+                    'TikTok could not list Instant Forms automatically because your Advertiser connection does not include Instant Page permission. Enable Instant Page permission in your TikTok Developer Portal and click Reconnect Advertiser.',
                     422
                 );
             }
