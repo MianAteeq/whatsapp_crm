@@ -36,7 +36,7 @@ class TikTokAccountsApiService
             if (!empty($scopes) && !array_intersect($requiredScopes, $scopes)) {
                 return 'permission_missing';
             }
-            if (!$approved) {
+            if (!$approved && $connection->status !== 'connected') {
                 return $sandbox ? 'available_for_testing' : 'pending_app_approval';
             }
             return 'connected';
@@ -91,6 +91,18 @@ class TikTokAccountsApiService
                     'profile_views',
                 ]),
             ]);
+
+            if ($response->status() === 403 || in_array($response->json('code'), [40001, 40002, 40301], true)) {
+                $response = $this->request('get', '/business/get/', $connection->access_token, [
+                    'business_id' => $connection->account_id,
+                    'fields' => json_encode([
+                        'display_name',
+                        'username',
+                        'profile_image',
+                        'followers_count',
+                    ]),
+                ]);
+            }
 
             $this->assertOk($response, 'Failed to retrieve TikTok account insights.');
 
