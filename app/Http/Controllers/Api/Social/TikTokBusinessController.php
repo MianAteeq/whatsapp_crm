@@ -464,7 +464,8 @@ class TikTokBusinessController extends Controller
         try {
             return response()->json($leads->syncForms($tenantId, $id, $validated['advertiser_id'] ?? null));
         } catch (RuntimeException $e) {
-            abort($e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422, $e->getMessage());
+            $status = $e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422;
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $status);
         }
     }
 
@@ -473,7 +474,8 @@ class TikTokBusinessController extends Controller
         try {
             return response()->json($leads->syncLeads($this->tenant($request), $formId));
         } catch (RuntimeException $e) {
-            abort($e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422, $e->getMessage());
+            $status = $e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422;
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $status);
         }
     }
 
@@ -483,7 +485,8 @@ class TikTokBusinessController extends Controller
         try {
             return response()->json($leads->createTestLead($this->tenant($request), $formId, $validated['lead_data'] ?? []));
         } catch (RuntimeException $e) {
-            abort($e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422, $e->getMessage());
+            $status = $e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422;
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $status);
         }
     }
 
