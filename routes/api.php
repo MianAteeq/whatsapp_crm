@@ -669,6 +669,9 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/tiktok-business/accounts/{id}/comments', [TikTokBusinessController::class, 'createComment'])->whereNumber('id')->middleware('throttle:20,1');
         Route::post('/tiktok-business/accounts/{id}/publish/video', [TikTokBusinessController::class, 'publishVideo'])->whereNumber('id')->middleware('throttle:10,1');
         Route::post('/tiktok-business/accounts/{id}/publish/photo', [TikTokBusinessController::class, 'publishPhoto'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::get('/tiktok-business/accounts/{id}/url-properties', [TikTokBusinessController::class, 'listUrlProperties'])->whereNumber('id');
+        Route::post('/tiktok-business/accounts/{id}/url-properties/add', [TikTokBusinessController::class, 'addUrlProperty'])->whereNumber('id')->middleware('throttle:10,1');
+        Route::post('/tiktok-business/accounts/{id}/url-properties/verify', [TikTokBusinessController::class, 'verifyUrlProperty'])->whereNumber('id')->middleware('throttle:10,1');
         Route::get('/tiktok-business/accounts/{id}/publish/status', [TikTokBusinessController::class, 'publishStatus'])->whereNumber('id');
         Route::get('/tiktok-business/accounts/{id}/video/settings', [TikTokBusinessController::class, 'videoSettings'])->whereNumber('id');
         Route::get('/tiktok-business/accounts/{id}/publish/locations', [TikTokBusinessController::class, 'searchLocations'])->whereNumber('id');

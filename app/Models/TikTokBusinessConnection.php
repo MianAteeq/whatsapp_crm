@@ -42,4 +42,9 @@ class TikTokBusinessConnection extends Model
     {
         return $this->hasMany(TikTokLeadForm::class, 'tiktok_business_connection_id');
     }
+
+    public function urlProperties(): HasMany
+    {
+        return $this->hasMany(TikTokBusinessUrlProperty::class, 'tiktok_business_connection_id');
+    }
 }

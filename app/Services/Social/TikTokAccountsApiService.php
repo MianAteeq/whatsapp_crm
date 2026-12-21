@@ -5,6 +5,7 @@ namespace App\Services\Social;
 use App\Models\SocialAnalytic;
 use App\Models\SocialComment;
 use App\Models\TikTokBusinessConnection;
+use App\Models\TikTokBusinessUrlProperty;
 use Carbon\Carbon;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Cache;
@@ -360,6 +361,7 @@ class TikTokAccountsApiService
     {
         $this->ensureValidToken($connection);
         $this->validatePublicMediaUrl($videoUrl, 'video');
+        $this->assertMediaHostVerifiedForConnection($connection, $videoUrl);
         $mediaHost = (string) (parse_url($videoUrl, PHP_URL_HOST) ?? '');
 
         $cleanCaption = mb_substr(trim($caption), 0, 2200);
@@ -402,6 +404,7 @@ class TikTokAccountsApiService
         }
         foreach ($validUrls as $photoUrl) {
             $this->validatePublicMediaUrl($photoUrl, 'photo');
+            $this->assertMediaHostVerifiedForConnection($connection, $photoUrl);
         }
         $mediaHost = (string) (parse_url($validUrls[0], PHP_URL_HOST) ?? '');
 
@@ -610,6 +613,232 @@ class TikTokAccountsApiService
         return (array) ($response->json('data') ?? []);
     }
 
+    public function defaultMediaHost(): string
+    {
+        $appUrl = (string) config('app.url', '');
+        $host = strtolower((string) parse_url($appUrl, PHP_URL_HOST));
+        if ($host !== '' && !in_array($host, ['localhost', '127.0.0.1', '::1'], true)) {
+            return $host;
+        }
+        return 'crm.throbtech.com';
+    }
+
+    public function normalizeHost(string $hostOrUrl): string
+    {
+        $trimmed = trim($hostOrUrl);
+        if ($trimmed === '') {
+            throw new RuntimeException('Media domain host is required.', 422);
+        }
+        $candidate = str_contains($trimmed, '://') ? $trimmed : ('https://' . $trimmed);
+        $host = strtolower((string) parse_url($candidate, PHP_URL_HOST));
+        if ($host === '' || in_array($host, ['localhost', '127.0.0.1', '::1'], true)) {
+            throw new RuntimeException('Enter a valid public domain host (e.g. crm.throbtech.com).', 422);
+        }
+        return $host;
+    }
+
+    public function hostMatchesProperty(string $mediaHost, string $propertyHost): bool
+    {
+        $mediaHost = strtolower(trim($mediaHost));
+        $propertyHost = strtolower(trim($propertyHost));
+        if ($mediaHost === '' || $propertyHost === '') {
+            return false;
+        }
+        return $mediaHost === $propertyHost || str_ends_with($mediaHost, '.' . $propertyHost);
+    }
+
+    public function assertMediaHostVerifiedForConnection(TikTokBusinessConnection $connection, string $mediaUrl): void
+    {
+        $mediaHost = strtolower((string) (parse_url($mediaUrl, PHP_URL_HOST) ?? ''));
+        $verified = TikTokBusinessUrlProperty::where('tiktok_business_connection_id', $connection->id)
+            ->where('status', 'verified')
+            ->get();
+
+        foreach ($verified as $prop) {
+            if ($this->hostMatchesProperty($mediaHost, (string) $prop->host)) {
+                return;
+            }
+        }
+
+        throw new RuntimeException(
+            "Media domain \"{$mediaHost}\" is not verified for TikTok account \"{$connection->name}\". Register and verify the URL property for this account before publishing.",
+            422
+        );
+    }
+
+    public function listUrlProperties(TikTokBusinessConnection $connection, int $pageSize = 50): array
+    {
+        $this->ensureValidToken($connection);
+
+        $params = array_merge($this->propertyCredentialsPayload($connection), [
+            'page_size' => max(1, min(100, $pageSize)),
+        ]);
+
+        $response = $this->request('get', '/business/property/list/', $connection->access_token, $params);
+        $this->assertOk($response, 'Failed to list TikTok URL properties. If TikTok rejects /business/property/list/, escalate to TikTok Business API Support with this request_id.', [
+            'endpoint' => '/business/property/list/',
+        ]);
+
+        $requestId = $response->json('request_id') ?: $response->header('x-tt-logid') ?: null;
+        $items = (array) ($response->json('data.url_properties') ?? $response->json('data.list') ?? []);
+        $synced = [];
+
+        foreach ($items as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $rawUrl = (string) ($item['url'] ?? $item['property_url'] ?? '');
+            if ($rawUrl === '') {
+                continue;
+            }
+            $host = $this->normalizeHost($rawUrl);
+            $status = $this->mapPropertyStatus($item['property_status'] ?? $item['status'] ?? null);
+            $existing = TikTokBusinessUrlProperty::where('tiktok_business_connection_id', $connection->id)
+                ->where('host', $host)
+                ->first();
+
+            $attrs = [
+                'tenant_id' => $connection->tenant_id,
+                'business_id' => $connection->account_id,
+                'property_type' => (int) ($item['property_type'] ?? 1),
+                'property_id' => isset($item['property_id']) ? (string) $item['property_id'] : $existing?->property_id,
+                'status' => $status,
+                'last_request_id' => $requestId,
+                'last_checked_at' => now(),
+                'last_error' => $status === 'verified' ? null : ($item['fail_reason'] ?? $existing?->last_error),
+            ];
+            if (!empty($item['signature'])) {
+                $attrs['signature'] = (string) $item['signature'];
+            }
+            if ($status === 'verified' && !$existing?->verified_at) {
+                $attrs['verified_at'] = now();
+            }
+
+            $record = TikTokBusinessUrlProperty::updateOrCreate(
+                ['tiktok_business_connection_id' => $connection->id, 'host' => $host],
+                $attrs
+            );
+            $synced[] = $record;
+        }
+
+        return $synced;
+    }
+
+    public function addUrlProperty(TikTokBusinessConnection $connection, ?string $hostOrUrl = null): TikTokBusinessUrlProperty
+    {
+        $this->ensureValidToken($connection);
+        $host = $this->normalizeHost($hostOrUrl ?: $this->defaultMediaHost());
+
+        $payload = array_merge($this->propertyCredentialsPayload($connection), [
+            'url_property_meta' => [
+                'property_type' => 1,
+                'url' => $host,
+            ],
+        ]);
+
+        $response = $this->request('post', '/business/property/add/', $connection->access_token, $payload);
+        $this->assertOk($response, 'Failed to register TikTok URL property. If /business/property/add/ is unavailable for your app, contact TikTok Business API Support with this request_id.', [
+            'endpoint' => '/business/property/add/',
+            'media_host' => $host,
+        ]);
+
+        $requestId = $response->json('request_id') ?: $response->header('x-tt-logid') ?: null;
+        $data = (array) ($response->json('data') ?? []);
+        $info = (array) ($data['url_property_info'] ?? $data);
+        $status = $this->mapPropertyStatus($info['property_status'] ?? $info['status'] ?? 0);
+
+        return TikTokBusinessUrlProperty::updateOrCreate(
+            ['tiktok_business_connection_id' => $connection->id, 'host' => $host],
+            [
+                'tenant_id' => $connection->tenant_id,
+                'business_id' => $connection->account_id,
+                'property_type' => (int) ($info['property_type'] ?? 1),
+                'property_id' => isset($info['property_id']) ? (string) $info['property_id'] : null,
+                'signature' => isset($info['signature']) ? (string) $info['signature'] : null,
+                'status' => $status,
+                'last_error' => null,
+                'last_request_id' => $requestId,
+                'verified_at' => $status === 'verified' ? now() : null,
+                'last_checked_at' => now(),
+            ]
+        );
+    }
+
+    public function verifyUrlProperty(TikTokBusinessConnection $connection, ?string $hostOrUrl = null): TikTokBusinessUrlProperty
+    {
+        $this->ensureValidToken($connection);
+        $host = $this->normalizeHost($hostOrUrl ?: $this->defaultMediaHost());
+
+        $existing = TikTokBusinessUrlProperty::where('tiktok_business_connection_id', $connection->id)
+            ->where('host', $host)
+            ->first();
+
+        $payload = array_merge($this->propertyCredentialsPayload($connection), array_filter([
+            'property_id' => $existing?->property_id,
+            'url' => $host,
+            'url_property_meta' => [
+                'property_type' => $existing?->property_type ?? 1,
+                'url' => $host,
+            ],
+        ], fn ($v) => $v !== null && $v !== ''));
+
+        $response = $this->request('post', '/business/property/verify/', $connection->access_token, $payload);
+        $this->assertOk($response, 'Failed to verify TikTok URL property.', [
+            'endpoint' => '/business/property/verify/',
+            'media_host' => $host,
+        ]);
+
+        $requestId = $response->json('request_id') ?: $response->header('x-tt-logid') ?: null;
+        $data = (array) ($response->json('data') ?? []);
+        $info = (array) ($data['url_property_info'] ?? $data);
+        $status = $this->mapPropertyStatus($info['property_status'] ?? $info['status'] ?? 0);
+        $failReason = $status === 'verified'
+            ? null
+            : (string) ($info['fail_reason'] ?? $info['message'] ?? ($status === 'failed' ? 'DNS TXT record verification failed. Confirm the TXT record has propagated and retry.' : 'DNS TXT record verification is pending propagation.'));
+
+        return TikTokBusinessUrlProperty::updateOrCreate(
+            ['tiktok_business_connection_id' => $connection->id, 'host' => $host],
+            [
+                'tenant_id' => $connection->tenant_id,
+                'business_id' => $connection->account_id,
+                'property_type' => (int) ($info['property_type'] ?? $existing?->property_type ?? 1),
+                'property_id' => isset($info['property_id']) ? (string) $info['property_id'] : $existing?->property_id,
+                'signature' => isset($info['signature']) ? (string) $info['signature'] : $existing?->signature,
+                'status' => $status,
+                'last_error' => $failReason,
+                'last_request_id' => $requestId,
+                'verified_at' => $status === 'verified' ? ($existing?->verified_at ?? now()) : null,
+                'last_checked_at' => now(),
+            ]
+        );
+    }
+
+    private function propertyCredentialsPayload(TikTokBusinessConnection $connection): array
+    {
+        return array_filter([
+            'business_id' => $connection->account_id,
+            'app_id' => config('services.tiktok_business.app_id'),
+            'secret' => config('services.tiktok_business.app_secret'),
+        ], fn ($v) => $v !== null && $v !== '');
+    }
+
+    private function mapPropertyStatus(mixed $rawStatus): string
+    {
+        if (is_numeric($rawStatus)) {
+            return match ((int) $rawStatus) {
+                1 => 'verified',
+                2 => 'failed',
+                default => 'pending',
+            };
+        }
+        $normalized = strtoupper(trim((string) $rawStatus));
+        return match ($normalized) {
+            'VERIFIED', 'SUCCESS', 'ACTIVE' => 'verified',
+            'FAILED', 'REJECTED', 'ERROR' => 'failed',
+            default => 'pending',
+        };
+    }
+
     private function request(string $method, string $path, #[\SensitiveParameter] string $accessToken, array $params = []): Response
     {
         $client = Http::acceptJson()
@@ -663,6 +892,10 @@ class TikTokAccountsApiService
             'media_host' => $context['media_host'] ?? null,
         ], fn ($v) => $v !== null && $v !== ''));
 
+        if ($message !== '' && (str_contains(strtolower($message), 'pull_from_url') || str_contains(strtolower($message), 'ownership'))) {
+            $hostNote = !empty($context['media_host']) ? " Verify domain \"{$context['media_host']}\" in your TikTok Developer Portal." : '';
+            throw new RuntimeException($message . $hostNote, $response->status() ?: 422);
+        }
         if ($response->status() === 429) {
             throw new RuntimeException('TikTok API rate limit reached. Please retry shortly.', 429);
         }
@@ -671,11 +904,6 @@ class TikTokAccountsApiService
         }
         if ($response->status() === 403 || in_array($code, [40001, 40002, 40301], true)) {
             throw new RuntimeException($message ?: 'TikTok Accounts API permission missing or pending app approval.', 403);
-        }
-
-        if ($message !== '' && (str_contains(strtolower($message), 'pull_from_url') || str_contains(strtolower($message), 'ownership'))) {
-            $hostNote = !empty($context['media_host']) ? " Verify domain \"{$context['media_host']}\" in your TikTok Developer Portal." : '';
-            throw new RuntimeException($message . $hostNote, $response->status() ?: 422);
         }
 
         throw new RuntimeException($message ?: $fallbackMessage, $response->status() ?: 422);

@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\Social;
 use App\Http\Controllers\Controller;
 use App\Models\SocialComment;
 use App\Models\TikTokBusinessConnection;
+use App\Models\TikTokBusinessUrlProperty;
 use App\Models\TikTokLeadForm;
 use App\Models\TikTokLeadSubmission;
 use App\Models\User;
@@ -510,6 +511,94 @@ class TikTokBusinessController extends Controller
         }
     }
 
+    public function listUrlProperties(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        try {
+            $sync = $request->boolean('sync', false);
+            $items = $sync
+                ? $accountsApi->listUrlProperties($conn)
+                : TikTokBusinessUrlProperty::where('tiktok_business_connection_id', $conn->id)->get()->all();
+
+            return response()->json([
+                'success' => true,
+                'default_media_host' => $accountsApi->defaultMediaHost(),
+                'properties' => array_map(fn (TikTokBusinessUrlProperty $p) => $this->formatUrlProperty($p), $items),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function addUrlProperty(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate([
+            'host' => ['sometimes', 'nullable', 'string', 'max:255'],
+        ]);
+
+        try {
+            $prop = $accountsApi->addUrlProperty($conn, $validated['host'] ?? null);
+            return response()->json([
+                'success' => true,
+                'property' => $this->formatUrlProperty($prop),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function verifyUrlProperty(Request $request, int $id, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->findOrFail($id);
+
+        $validated = $request->validate([
+            'host' => ['sometimes', 'nullable', 'string', 'max:255'],
+        ]);
+
+        try {
+            $prop = $accountsApi->verifyUrlProperty($conn, $validated['host'] ?? null);
+            return response()->json([
+                'success' => true,
+                'property' => $this->formatUrlProperty($prop),
+            ]);
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    private function formatUrlProperty(TikTokBusinessUrlProperty $prop): array
+    {
+        return [
+            'id' => $prop->id,
+            'host' => $prop->host,
+            'property_type' => $prop->property_type,
+            'property_id' => $prop->property_id,
+            'signature' => $prop->signature,
+            'status' => $prop->status,
+            'last_error' => $prop->last_error,
+            'last_request_id' => $prop->last_request_id,
+            'verified_at' => $prop->verified_at?->toIso8601String(),
+            'last_checked_at' => $prop->last_checked_at?->toIso8601String(),
+            'dns_record' => $prop->signature ? [
+                'type' => 'TXT',
+                'host' => $prop->host,
+                'value' => $prop->signature,
+            ] : null,
+        ];
+    }
+
     public function publishVideo(Request $request, int $id, TikTokAccountsApiService $accountsApi)
     {
         $tenantId = $this->tenant($request);
@@ -922,8 +1011,21 @@ class TikTokBusinessController extends Controller
         $submissionsCount = TikTokLeadSubmission::where('tenant_id', $tenantId)->count();
 
         $accountsApi ??= app(TikTokAccountsApiService::class);
-        $formattedAccounts = $accountsApiConnections->map(function (TikTokBusinessConnection $c) use ($accountsApi) {
-            return $c->toArray() + ['capabilities' => $accountsApi->capabilities($c)];
+        $urlPropsByConn = TikTokBusinessUrlProperty::where('tenant_id', $tenantId)
+            ->whereIn('tiktok_business_connection_id', $accountsApiConnections->pluck('id'))
+            ->get()
+            ->groupBy('tiktok_business_connection_id');
+
+        $formattedAccounts = $accountsApiConnections->map(function (TikTokBusinessConnection $c) use ($accountsApi, $urlPropsByConn) {
+            $props = ($urlPropsByConn->get($c->id) ?? collect())
+                ->map(fn (TikTokBusinessUrlProperty $p) => $this->formatUrlProperty($p))
+                ->values()
+                ->all();
+            return $c->toArray() + [
+                'capabilities' => $accountsApi->capabilities($c),
+                'default_media_host' => $accountsApi->defaultMediaHost(),
+                'url_properties' => $props,
+            ];
         })->values();
 
         return [

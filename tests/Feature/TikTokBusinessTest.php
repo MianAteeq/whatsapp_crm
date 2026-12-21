@@ -61,6 +61,7 @@ class TikTokBusinessTest extends TestCase
             '2026_12_15_000001_make_social_account_id_nullable_on_inbox_tables.php',
             '2026_12_15_000002_support_tiktok_accounts_api_in_social_tables.php',
             '2026_12_15_000003_add_metadata_to_social_post_targets.php',
+            '2026_12_21_000001_create_tiktok_business_url_properties_table.php',
         ] as $migration) {
             (require database_path('migrations/' . $migration))->up();
         }
@@ -220,6 +221,16 @@ class TikTokBusinessTest extends TestCase
             'status' => 'connected',
         ]);
 
+        \App\Models\TikTokBusinessUrlProperty::create([
+            'tenant_id' => $user->tenant_id,
+            'tiktok_business_connection_id' => $conn->id,
+            'business_id' => $conn->account_id,
+            'host' => 'cdn.example.test',
+            'property_type' => 1,
+            'status' => 'verified',
+            'verified_at' => now(),
+        ]);
+
         Http::fake([
             'business-api.tiktok.com/open_api/v1.3/page/get/*' => Http::response([
                 'code' => 0,
@@ -336,6 +347,16 @@ class TikTokBusinessTest extends TestCase
             'status' => 'connected',
         ]);
 
+        \App\Models\TikTokBusinessUrlProperty::create([
+            'tenant_id' => $user->tenant_id,
+            'tiktok_business_connection_id' => $conn->id,
+            'business_id' => $conn->account_id,
+            'host' => 'cdn.example.test',
+            'property_type' => 1,
+            'status' => 'verified',
+            'verified_at' => now(),
+        ]);
+
         Http::fake([
             'business-api.tiktok.com/open_api/v1.3/business/get/*' => Http::response([
                 'code' => 0,
@@ -443,6 +464,16 @@ class TikTokBusinessTest extends TestCase
             'expires_at' => now()->addHour(),
             'granted_scopes' => ['video.publish'],
             'status' => 'connected',
+        ]);
+
+        \App\Models\TikTokBusinessUrlProperty::create([
+            'tenant_id' => $user->tenant_id,
+            'tiktok_business_connection_id' => $conn->id,
+            'business_id' => $conn->account_id,
+            'host' => 'cdn.example.test',
+            'property_type' => 1,
+            'status' => 'verified',
+            'verified_at' => now(),
         ]);
 
         Http::fake([
@@ -731,11 +762,31 @@ class TikTokBusinessTest extends TestCase
             'status' => 'connected',
         ]);
 
+        \App\Models\TikTokBusinessUrlProperty::create([
+            'tenant_id' => $user->tenant_id,
+            'tiktok_business_connection_id' => $conn->id,
+            'business_id' => $conn->account_id,
+            'host' => 'cdn.example.test',
+            'property_type' => 1,
+            'status' => 'verified',
+            'verified_at' => now(),
+        ]);
+
         // Rejects non-HTTPS or localhost media URLs before calling TikTok
         $this->actingAs($user, 'sanctum')->postJson(self::API . '/accounts/' . $conn->id . '/publish/video', [
             'video_url' => 'http://localhost/storage/social/test.mp4',
             'caption' => 'Test',
         ])->assertStatus(422);
+
+        \App\Models\TikTokBusinessUrlProperty::create([
+            'tenant_id' => $user->tenant_id,
+            'tiktok_business_connection_id' => $conn->id,
+            'business_id' => $conn->account_id,
+            'host' => 'crm.throbtech.com',
+            'property_type' => 1,
+            'status' => 'verified',
+            'verified_at' => now(),
+        ]);
 
         Http::fake([
             'business-api.tiktok.com/open_api/v1.3/business/video/publish/*' => Http::response([
@@ -766,6 +817,133 @@ class TikTokBusinessTest extends TestCase
                     && ($ctx['tiktok_code'] ?? null) === 40002
                     && !str_contains((string) $serialized, $secretToken);
             });
+    }
+
+    public function test_url_property_add_verify_list_and_per_account_publish_guard(): void
+    {
+        $userA = $this->user();
+        $userB = $this->user();
+
+        $connA = TikTokBusinessConnection::create([
+            'tenant_id' => $userA->tenant_id,
+            'connection_type' => 'accounts_api',
+            'account_id' => 'tt-biz-a',
+            'name' => 'Account A',
+            'access_token' => 'token-a',
+            'granted_scopes' => ['video.publish'],
+            'status' => 'connected',
+        ]);
+
+        $connB = TikTokBusinessConnection::create([
+            'tenant_id' => $userB->tenant_id,
+            'connection_type' => 'accounts_api',
+            'account_id' => 'tt-biz-b',
+            'name' => 'Account B',
+            'access_token' => 'token-b',
+            'granted_scopes' => ['video.publish'],
+            'status' => 'connected',
+        ]);
+
+        // Unverified account A is blocked before calling /business/video/publish/
+        $this->actingAs($userA, 'sanctum')->postJson(self::API . '/accounts/' . $connA->id . '/publish/video', [
+            'video_url' => 'https://crm.throbtech.com/storage/social/1/demo.mp4',
+            'caption' => 'Blocked until verified',
+        ])->assertStatus(422);
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/business/property/add/*' => Http::response([
+                'code' => 0,
+                'request_id' => 'req-add-1',
+                'data' => [
+                    'property_id' => 'prop-123',
+                    'url' => 'crm.throbtech.com',
+                    'property_type' => 1,
+                    'property_status' => 0,
+                    'signature' => 'tiktok-developers-site-verification=abc123xyz',
+                ],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/business/property/verify/*' => Http::sequence()
+                ->push([
+                    'code' => 0,
+                    'request_id' => 'req-verify-fail',
+                    'data' => [
+                        'property_id' => 'prop-123',
+                        'url' => 'crm.throbtech.com',
+                        'property_status' => 2,
+                        'fail_reason' => 'DNS TXT record not found yet.',
+                    ],
+                ])
+                ->push([
+                    'code' => 0,
+                    'request_id' => 'req-verify-ok',
+                    'data' => [
+                        'property_id' => 'prop-123',
+                        'url' => 'crm.throbtech.com',
+                        'property_status' => 1,
+                    ],
+                ]),
+            'business-api.tiktok.com/open_api/v1.3/business/property/list/*' => Http::response([
+                'code' => 0,
+                'request_id' => 'req-list-1',
+                'data' => [
+                    'url_properties' => [[
+                        'property_id' => 'prop-123',
+                        'property_type' => 1,
+                        'url' => 'crm.throbtech.com',
+                        'property_status' => 1,
+                    ]],
+                ],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/business/video/publish/*' => Http::response([
+                'code' => 0,
+                'data' => ['share_id' => 'pub-ok-1'],
+            ]),
+        ]);
+
+        // 1. Add property -> pending + signature encrypted at rest
+        $addRes = $this->actingAs($userA, 'sanctum')
+            ->postJson(self::API . '/accounts/' . $connA->id . '/url-properties/add', ['host' => 'crm.throbtech.com'])
+            ->assertOk()
+            ->assertJsonPath('property.status', 'pending')
+            ->assertJsonPath('property.dns_record.value', 'tiktok-developers-site-verification=abc123xyz');
+
+        $propModel = \App\Models\TikTokBusinessUrlProperty::sole();
+        $this->assertNotSame('tiktok-developers-site-verification=abc123xyz', $propModel->getRawOriginal('signature'));
+
+        // 2. Verify fails first (DNS not propagated)
+        $this->actingAs($userA, 'sanctum')
+            ->postJson(self::API . '/accounts/' . $connA->id . '/url-properties/verify', ['host' => 'crm.throbtech.com'])
+            ->assertOk()
+            ->assertJsonPath('property.status', 'failed');
+
+        // 3. Verify succeeds after DNS propagates
+        $this->actingAs($userA, 'sanctum')
+            ->postJson(self::API . '/accounts/' . $connA->id . '/url-properties/verify', ['host' => 'crm.throbtech.com'])
+            ->assertOk()
+            ->assertJsonPath('property.status', 'verified');
+
+        // 4. List sync returns verified property
+        $this->actingAs($userA, 'sanctum')
+            ->getJson(self::API . '/accounts/' . $connA->id . '/url-properties?sync=1')
+            ->assertOk()
+            ->assertJsonPath('properties.0.status', 'verified');
+
+        // 5. Account A can now publish to crm.throbtech.com, but NOT to an unverified host
+        $this->actingAs($userA, 'sanctum')->postJson(self::API . '/accounts/' . $connA->id . '/publish/video', [
+            'video_url' => 'https://crm.throbtech.com/storage/social/1/demo.mp4',
+            'caption' => 'Allowed now',
+        ])->assertOk()->assertJsonPath('data.share_id', 'pub-ok-1');
+
+        $this->actingAs($userA, 'sanctum')->postJson(self::API . '/accounts/' . $connA->id . '/publish/video', [
+            'video_url' => 'https://other-cdn.example.com/demo.mp4',
+            'caption' => 'Unverified host',
+        ])->assertStatus(422);
+
+        // 6. Account B (different tenant/account) is STILL blocked because verification is per-account
+        $this->actingAs($userB, 'sanctum')->postJson(self::API . '/accounts/' . $connB->id . '/publish/video', [
+            'video_url' => 'https://crm.throbtech.com/storage/social/2/demo.mp4',
+            'caption' => 'Must not inherit Account A verification',
+        ])->assertStatus(422);
     }
 
     private function user(): User
