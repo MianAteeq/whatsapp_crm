@@ -74,14 +74,27 @@ class TikTokLeadGenService
                 $hasMore = false;
 
                 do {
-                    $query = array_filter([
-                        'advertiser_id' => $advId,
-                        'library_id' => $libId,
-                        'page' => $page,
-                        'page_size' => 50,
-                    ], fn ($v) => $v !== null && $v !== '');
+                    $query = $libId
+                        ? [
+                            'library_id' => $libId,
+                            'business_type' => 'LEAD_GEN',
+                            'page' => $page,
+                            'page_size' => 50,
+                        ]
+                        : [
+                            'advertiser_id' => $advId,
+                            'page' => $page,
+                            'page_size' => 50,
+                        ];
 
                     $response = $this->leadHttpGet('/page/get/', $connection->access_token, $query, $region);
+                    if ($libId && (!$response->successful() || $response->json('code') !== 0)) {
+                        $response = $this->leadHttpGet('/page/get/', $connection->access_token, [
+                            'library_id' => $libId,
+                            'page' => $page,
+                            'page_size' => 50,
+                        ], $region);
+                    }
                     $lastRequestId = $response->json('request_id') ?: $response->header('x-tt-logid') ?: $lastRequestId;
 
                     $list = $response->successful() && $response->json('code') === 0
@@ -984,7 +997,8 @@ class TikTokLeadGenService
             'resolved_region' => $region,
         ];
 
-        if (!empty($advInfo['role']) && strtoupper((string) $advInfo['role']) !== 'ADMIN') {
+        $roleUpper = strtoupper((string) ($advInfo['role'] ?? ''));
+        if ($roleUpper !== '' && in_array($roleUpper, ['ROLE_OPERATOR', 'OPERATOR', 'ANALYST', 'ROLE_ANALYST'], true)) {
             $blockers[] = "Authorized TikTok user role is {$advInfo['role']} (ADMIN role required to retrieve Lead Generation PII).";
         }
 
@@ -1006,12 +1020,17 @@ class TikTokLeadGenService
 
         foreach ($targets as $t) {
             $libId = $t['library_id'];
-            $pageRes = $this->leadHttpGet('/page/get/', $connection->access_token, array_filter([
-                'advertiser_id' => $advId,
-                'library_id' => $libId,
-                'page' => 1,
-                'page_size' => 50,
-            ], fn ($v) => $v !== null && $v !== ''), $region);
+            $pageQuery = $libId
+                ? ['library_id' => $libId, 'business_type' => 'LEAD_GEN', 'page' => 1, 'page_size' => 50]
+                : ['advertiser_id' => $advId, 'page' => 1, 'page_size' => 50];
+            $pageRes = $this->leadHttpGet('/page/get/', $connection->access_token, $pageQuery, $region);
+            if ($libId && (!$pageRes->successful() || $pageRes->json('code') !== 0)) {
+                $pageRes = $this->leadHttpGet('/page/get/', $connection->access_token, [
+                    'library_id' => $libId,
+                    'page' => 1,
+                    'page_size' => 50,
+                ], $region);
+            }
 
             $list = $pageRes->successful() && $pageRes->json('code') === 0
                 ? (array) ($pageRes->json('data.list') ?? [])

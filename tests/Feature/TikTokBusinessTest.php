@@ -1202,7 +1202,7 @@ class TikTokBusinessTest extends TestCase
                 'data' => ['list' => [['library_id' => 'lib-900', 'name' => 'BC Lead Library']]],
             ]),
             'business-api.tiktok.com/open_api/v1.3/page/get/*' => function (\Illuminate\Http\Client\Request $request) {
-                if (($request->data()['library_id'] ?? null) === 'lib-900') {
+                if (($request->data()['library_id'] ?? null) === 'lib-900' && !isset($request->data()['advertiser_id'])) {
                     return Http::response([
                         'code' => 0,
                         'data' => ['list' => [['page_id' => 'form-eu-1', 'title' => 'EU Instant Form']]],
