@@ -1481,7 +1481,7 @@ class TikTokBusinessController extends Controller
         $accountsStatus = $this->resolveAccountsStatus($appConfigured, $oauth->accountsEnabled(), $sandbox, $accountsApiConnections->first());
 
         $activeAdvId = (string) ($advertiserAccounts->first()?->advertiser_ids[0] ?? '');
-        $formsQuery = TikTokLeadForm::where('tenant_id', $tenantId);
+        $formsQuery = TikTokLeadForm::where('tenant_id', $tenantId)->withCount('submissions');
         if ($activeAdvId !== '') {
             $formsQuery->orderByRaw('CASE WHEN advertiser_id = ? THEN 0 ELSE 1 END', [$activeAdvId]);
         }
