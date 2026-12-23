@@ -12,3 +12,4 @@ Artisan::command('inspire', function () {
 Schedule::command('social:publish-scheduled')->everyMinute();
 Schedule::command('email:process-scheduled')->everyMinute();
 Schedule::command('inbox:reconcile-sla')->everyMinute()->withoutOverlapping();
+Schedule::command('tiktok:sync-leads')->everyFifteenMinutes()->withoutOverlapping();

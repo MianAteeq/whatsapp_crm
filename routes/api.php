@@ -666,6 +666,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/tiktok-business/accounts/comments/{commentId}/replies', [TikTokBusinessController::class, 'listCommentReplies'])->whereNumber('commentId');
         Route::post('/tiktok-business/accounts/comments/{commentId}/like', [TikTokBusinessController::class, 'likeComment'])->whereNumber('commentId')->middleware('throttle:20,1');
         Route::post('/tiktok-business/accounts/comments/{commentId}/pin', [TikTokBusinessController::class, 'pinComment'])->whereNumber('commentId')->middleware('throttle:20,1');
+        Route::post('/tiktok-business/accounts/comments/{commentId}/promote-lead', [TikTokBusinessController::class, 'promoteCommentToLead'])->whereNumber('commentId')->middleware('throttle:20,1');
         Route::post('/tiktok-business/accounts/{id}/comments', [TikTokBusinessController::class, 'createComment'])->whereNumber('id')->middleware('throttle:20,1');
         Route::post('/tiktok-business/accounts/{id}/publish/video', [TikTokBusinessController::class, 'publishVideo'])->whereNumber('id')->middleware('throttle:10,1');
         Route::post('/tiktok-business/accounts/{id}/publish/photo', [TikTokBusinessController::class, 'publishPhoto'])->whereNumber('id')->middleware('throttle:10,1');
@@ -694,7 +695,12 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/tiktok-business/leads/{id}/tasks', [TikTokBusinessController::class, 'createLeadTask'])->whereNumber('id')->middleware('throttle:10,1');
         Route::get('/tiktok-business/leads/{id}/tasks/status', [TikTokBusinessController::class, 'leadTaskStatus'])->whereNumber('id');
         Route::post('/tiktok-business/leads/forms/{formId}/tasks/download', [TikTokBusinessController::class, 'downloadLeadTask'])->whereNumber('formId')->middleware('throttle:10,1');
+        Route::get('/tiktok-business/leads/dashboard', [TikTokBusinessController::class, 'leadsDashboard']);
+        Route::post('/tiktok-business/leads/sync-all', [TikTokBusinessController::class, 'syncAllLeads'])->middleware('throttle:10,1');
         Route::get('/tiktok-business/leads/submissions', [TikTokBusinessController::class, 'listLeadSubmissions']);
+        Route::patch('/tiktok-business/leads/submissions/{id}', [TikTokBusinessController::class, 'updateLeadSubmission'])->whereNumber('id');
+        Route::post('/tiktok-business/leads/submissions/{id}/qualify', [TikTokBusinessController::class, 'qualifyLeadSubmission'])->whereNumber('id')->middleware('throttle:20,1');
+        Route::delete('/tiktok-business/leads/submissions/{id}', [TikTokBusinessController::class, 'deleteLeadSubmission'])->whereNumber('id');
         Route::get('/snapchat', [SnapchatController::class, 'index']);
         Route::post('/snapchat/connect', [SnapchatController::class, 'start'])->middleware('throttle:10,1');
         Route::post('/snapchat/{id}/refresh', [SnapchatController::class, 'refresh'])->whereNumber('id')->middleware('throttle:10,1');

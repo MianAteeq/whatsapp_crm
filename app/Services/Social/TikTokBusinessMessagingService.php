@@ -6,6 +6,7 @@ use App\Events\SocialConversationUpdated;
 use App\Events\SocialMessageReceived;
 use App\Models\SocialConversation;
 use App\Models\SocialMessage;
+use App\Models\SocialWebhookEvent;
 use App\Models\TikTokBusinessConnection;
 use Illuminate\Support\Facades\Http;
 use RuntimeException;
@@ -14,7 +15,12 @@ class TikTokBusinessMessagingService
 {
     private const BUSINESS_API = 'https://business-api.tiktok.com/open_api/v1.3';
 
-    public function __construct(private TikTokBusinessOAuth $oauth) {}
+    public function __construct(
+        private TikTokBusinessOAuth $oauth,
+        private ?TikTokLeadGenService $leadGen = null,
+    ) {
+        $this->leadGen ??= app(TikTokLeadGenService::class);
+    }
 
     public function listConversations(TikTokBusinessConnection $connection, int $limit = 20): array
     {
@@ -212,6 +218,27 @@ class TikTokBusinessMessagingService
             return ['ignored' => true, 'reason' => 'missing_message_identifiers'];
         }
 
+        $eventKey = 'tt_msg:' . $connection->account_id . ':' . $msgId;
+        $existingEvent = SocialWebhookEvent::where('platform', 'tiktok_business')
+            ->where('event_id', $eventKey)
+            ->first();
+        if ($existingEvent && $existingEvent->processed) {
+            return ['processed' => true, 'duplicate' => true, 'conversation_id' => null];
+        }
+
+        SocialWebhookEvent::updateOrCreate(
+            ['platform' => 'tiktok_business', 'event_id' => $eventKey],
+            [
+                'tenant_id' => $connection->tenant_id,
+                'event_type' => 'direct_message',
+                'sender_id' => (string) ($content['from_user']['open_id'] ?? $content['from'] ?? $convId),
+                'recipient_id' => $connection->account_id,
+                'payload' => $payload,
+                'processed' => true,
+                'processed_at' => now(),
+            ]
+        );
+
         $fromId = (string) ($content['from_user']['open_id'] ?? $content['from'] ?? $convId);
         $fromName = (string) ($content['from_user']['display_name'] ?? 'TikTok User');
         $text = (string) ($content['text']['body'] ?? $content['text'] ?? '');
@@ -257,9 +284,91 @@ class TikTokBusinessMessagingService
             $conversation->increment('unread_count');
             event(new SocialMessageReceived($conversation, $message));
             event(new SocialConversationUpdated($conversation));
+            $this->captureLeadFromMessage($connection, $conversation, $fromId, $fromName, $text, $content, $payload);
         }
 
         return ['processed' => true, 'duplicate' => !$message->wasRecentlyCreated, 'conversation_id' => $conversation->id];
+    }
+
+    private function captureLeadFromMessage(
+        TikTokBusinessConnection $connection,
+        SocialConversation $conversation,
+        string $fromId,
+        string $fromName,
+        string $text,
+        array $content,
+        array $rawPayload
+    ): void {
+        $referral = is_array($content['referral'] ?? null) ? $content['referral'] : [];
+        $adId = $content['ad_id'] ?? $referral['ad_id'] ?? null;
+        $campaignId = $content['campaign_id'] ?? $referral['campaign_id'] ?? null;
+        $isMessagingAd = !empty($adId) || !empty($campaignId) || strtoupper((string) ($referral['source'] ?? '')) === 'AD';
+
+        $email = $this->extractEmail($text);
+        $phone = $this->extractPhone($text);
+        $isInquiry = $isMessagingAd || $email !== null || $phone !== null || $this->looksLikeLeadInquiry($text);
+
+        if (!$isInquiry) {
+            return;
+        }
+
+        try {
+            $res = $this->leadGen->ingestInboundLead($connection->tenant_id, [
+                'platform_account_id' => $connection->account_id,
+                'platform_user_id' => $fromId,
+                'platform_conversation_id' => $conversation->platform_conversation_id,
+                'social_conversation_id' => $conversation->id,
+                'lead_source' => $isMessagingAd ? 'TikTok Ads → Messaging Ads' : 'TikTok → Direct Message',
+                'source_type' => $isMessagingAd ? 'messaging_ad' : 'direct_message',
+                'campaign_id' => $campaignId ? (string) $campaignId : null,
+                'campaign_name' => $content['campaign_name'] ?? $referral['campaign_name'] ?? null,
+                'ad_group_id' => $content['adgroup_id'] ?? $content['ad_group_id'] ?? $referral['ad_group_id'] ?? null,
+                'ad_id' => $adId ? (string) $adId : null,
+                'ad_name' => $content['ad_name'] ?? $referral['ad_name'] ?? null,
+                'full_name' => $fromName !== 'TikTok User' ? $fromName : null,
+                'email' => $email,
+                'phone' => $phone,
+                'message' => $text,
+                'custom_fields' => array_filter([
+                    'referral_source' => $referral['source'] ?? null,
+                    'first_interaction_at' => $conversation->created_at?->toIso8601String(),
+                ]),
+                'raw_payload' => $rawPayload,
+            ]);
+
+            if (!empty($res['contact_id']) && !$conversation->contact_id) {
+                $conversation->update(['contact_id' => $res['contact_id']]);
+            }
+        } catch (\Throwable) {
+            // Never break inbox message delivery if lead ingestion fails
+        }
+    }
+
+    private function extractEmail(string $text): ?string
+    {
+        if (preg_match('/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', $text, $m)) {
+            return strtolower($m[0]);
+        }
+        return null;
+    }
+
+    private function extractPhone(string $text): ?string
+    {
+        if (preg_match('/(?:\+?\d[\d\s\-()]{7,18}\d)/', $text, $m)) {
+            return trim($m[0]);
+        }
+        return null;
+    }
+
+    private function looksLikeLeadInquiry(string $text): bool
+    {
+        $lower = mb_strtolower($text);
+        foreach (['price', 'pricing', 'quote', 'cost', 'buy', 'order', 'book', 'demo', 'service', 'contact', 'call me', 'whatsapp', 'interested', 'details', 'info', 'سعر', 'طلب', 'تواصل', 'حجز', 'استفسار'] as $kw) {
+            if (str_contains($lower, $kw)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function ensureValidToken(TikTokBusinessConnection $connection): void

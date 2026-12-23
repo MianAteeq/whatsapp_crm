@@ -62,6 +62,7 @@ class TikTokBusinessTest extends TestCase
             '2026_12_15_000002_support_tiktok_accounts_api_in_social_tables.php',
             '2026_12_15_000003_add_metadata_to_social_post_targets.php',
             '2026_12_21_000001_create_tiktok_business_url_properties_table.php',
+            '2026_12_23_000001_enhance_tiktok_lead_management_tables.php',
         ] as $migration) {
             (require database_path('migrations/' . $migration))->up();
         }
@@ -944,6 +945,167 @@ class TikTokBusinessTest extends TestCase
             'video_url' => 'https://crm.throbtech.com/storage/social/2/demo.mp4',
             'caption' => 'Must not inherit Account A verification',
         ])->assertStatus(422);
+    }
+
+    public function test_unified_tiktok_lead_deduplication_attribution_dm_comment_ai_and_dashboard(): void
+    {
+        $userA = $this->user();
+        $userB = $this->user();
+
+        $advConn = TikTokBusinessConnection::create([
+            'tenant_id' => $userA->tenant_id,
+            'connection_type' => 'advertiser',
+            'account_id' => 'adv-101',
+            'name' => 'ThrobTech Ads',
+            'access_token' => 'adv-tok',
+            'advertiser_ids' => ['adv-101'],
+            'granted_scopes' => ['18000000', '12000000', '6'],
+            'status' => 'connected',
+        ]);
+
+        $msgConn = TikTokBusinessConnection::create([
+            'tenant_id' => $userA->tenant_id,
+            'connection_type' => 'messaging_account',
+            'account_id' => 'biz-msg-1',
+            'name' => 'ThrobTech Messaging',
+            'access_token' => 'msg-tok',
+            'granted_scopes' => ['user.info.basic', 'im.message.read', 'im.message.send'],
+            'status' => 'connected',
+        ]);
+
+        $form = TikTokLeadForm::create([
+            'tenant_id' => $userA->tenant_id,
+            'tiktok_business_connection_id' => $advConn->id,
+            'advertiser_id' => 'adv-101',
+            'page_id' => 'page-999',
+            'name' => 'CRM Demo Form',
+            'status' => 'active',
+        ]);
+
+        config(['services.tiktok_business.sandbox' => false]);
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/lead/get/*' => Http::response([
+                'code' => 0,
+                'data' => [
+                    'list' => [[
+                        'lead_id' => 'tt-lead-form-1',
+                        'campaign_id' => 'camp-1',
+                        'campaign_name' => 'Q4 Lead Gen',
+                        'adgroup_id' => 'ag-1',
+                        'ad_id' => 'ad-1',
+                        'ad_name' => 'CRM Video Ad',
+                        'field_data' => [
+                            ['field_name' => 'full_name', 'field_value' => 'Amina Ali'],
+                            ['field_name' => 'email', 'field_value' => 'Amina@Example.com'],
+                            ['field_name' => 'phone_number', 'field_value' => '+966 50 123 4567'],
+                            ['field_name' => 'city', 'field_value' => 'Riyadh'],
+                            ['field_name' => 'company_size', 'field_value' => '25-50'],
+                        ],
+                    ]],
+                    'page_info' => ['total_page' => 1],
+                ],
+            ]),
+        ]);
+
+        // 1. Paginated Instant Form sync + AI qualification + attribution
+        $this->actingAs($userA, 'sanctum')
+            ->postJson(self::API . '/leads/forms/' . $form->id . '/sync')
+            ->assertOk()
+            ->assertJsonPath('created', 1);
+
+        $formLead = TikTokLeadSubmission::where('lead_id', 'tt-lead-form-1')->sole();
+        $this->assertSame('TikTok → Instant Form', $formLead->lead_source);
+        $this->assertSame('Q4 Lead Gen', $formLead->campaign_name);
+        $this->assertSame('Riyadh', $formLead->city);
+        $this->assertSame('25-50', $formLead->custom_fields['company_size'] ?? null);
+        $this->assertGreaterThanOrEqual(70, (int) $formLead->ai_score);
+
+        // 2. Messaging Ad DM webhook -> captures lead & links to existing Contact by normalized phone
+        $dmPayload = [
+            'user_openid' => 'biz-msg-1',
+            'content' => [
+                'conversation_id' => 'conv-ad-1',
+                'message_id' => 'msg-ad-1',
+                'from_user' => ['open_id' => 'tt-user-55', 'display_name' => 'Amina Ali'],
+                'text' => ['body' => 'Hi, interested in pricing for +966 50 123 4567'],
+                'referral' => ['source' => 'AD', 'ad_id' => 'ad-88', 'campaign_id' => 'camp-88', 'campaign_name' => 'TikTok Msg Ads'],
+            ],
+        ];
+        $dmRaw = json_encode($dmPayload);
+        $dmSig = hash_hmac('sha256', $dmRaw, 'wh-secret');
+
+        $this->postJson('/api/v1/social/tiktok-business/webhook/messaging', $dmPayload, ['X-TikTok-Signature' => $dmSig])
+            ->assertOk()
+            ->assertJsonPath('processed', true);
+
+        // Replay is ignored
+        $this->postJson('/api/v1/social/tiktok-business/webhook/messaging', $dmPayload, ['X-TikTok-Signature' => $dmSig])
+            ->assertOk()
+            ->assertJsonPath('duplicate', true);
+
+        $msgLead = TikTokLeadSubmission::where('source_type', 'messaging_ad')->sole();
+        $this->assertSame('TikTok Ads → Messaging Ads', $msgLead->lead_source);
+        $this->assertSame($formLead->contact_id, $msgLead->contact_id); // Deduplicated to same Contact via phone
+
+        // 3. Comment-to-Lead promotion
+        $bizConn = TikTokBusinessConnection::create([
+            'tenant_id' => $userA->tenant_id,
+            'connection_type' => 'accounts_api',
+            'account_id' => 'tt-acc-1',
+            'name' => 'ThrobTech',
+            'username' => 'throbtech',
+            'access_token' => 'acc-tok',
+            'granted_scopes' => ['comment.list'],
+            'status' => 'connected',
+        ]);
+        $comment = SocialComment::create([
+            'tenant_id' => $userA->tenant_id,
+            'platform' => 'tiktok_business',
+            'post_id' => 'vid-55',
+            'comment_id' => 'cmt-900',
+            'commenter_id' => 'tt-commenter-9',
+            'commenter_name' => 'Omar',
+            'message' => 'Please email me pricing at omar@company.sa',
+            'metadata' => ['tiktok_business_connection_id' => $bizConn->id],
+        ]);
+
+        $this->actingAs($userA, 'sanctum')
+            ->postJson(self::API . '/accounts/comments/' . $comment->id . '/promote-lead')
+            ->assertOk()
+            ->assertJsonPath('duplicate', false);
+
+        // 4. Dashboard metrics, status/agent update, filtering, and tenant isolation
+        $this->actingAs($userA, 'sanctum')
+            ->getJson(self::API . '/leads/dashboard')
+            ->assertOk()
+            ->assertJsonPath('metrics.total', 3)
+            ->assertJsonPath('metrics.instant_form', 1)
+            ->assertJsonPath('metrics.messaging_ad', 1)
+            ->assertJsonPath('metrics.organic', 1);
+
+        $this->actingAs($userA, 'sanctum')
+            ->patchJson(self::API . '/leads/submissions/' . $msgLead->id, [
+                'lead_status' => 'converted',
+                'assigned_user_id' => $userA->id,
+            ])
+            ->assertOk()
+            ->assertJsonPath('data.lead_status', 'converted')
+            ->assertJsonPath('data.assigned_user_id', $userA->id);
+
+        $this->actingAs($userA, 'sanctum')
+            ->getJson(self::API . '/leads/submissions?source_type=messaging_ad&lead_status=converted')
+            ->assertOk()
+            ->assertJsonCount(1, 'data.data');
+
+        // Tenant B cannot view or delete Tenant A's lead
+        $this->actingAs($userB, 'sanctum')
+            ->deleteJson(self::API . '/leads/submissions/' . $msgLead->id)
+            ->assertNotFound();
+
+        $this->actingAs($userA, 'sanctum')
+            ->deleteJson(self::API . '/leads/submissions/' . $msgLead->id)
+            ->assertOk();
     }
 
     private function user(): User

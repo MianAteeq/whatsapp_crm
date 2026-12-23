@@ -3,19 +3,27 @@
 namespace App\Services\Social;
 
 use App\Models\Contact;
+use App\Models\SocialWebhookEvent;
 use App\Models\Tag;
 use App\Models\TikTokBusinessConnection;
 use App\Models\TikTokLeadForm;
 use App\Models\TikTokLeadSubmission;
+use App\Models\TikTokLeadSyncLog;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use RuntimeException;
 
 class TikTokLeadGenService
 {
     private const BUSINESS_API = 'https://business-api.tiktok.com/open_api/v1.3';
 
-    public function __construct(private TikTokBusinessOAuth $oauth) {}
+    public function __construct(
+        private TikTokBusinessOAuth $oauth,
+        private ?TikTokLeadQualificationService $qualifier = null,
+    ) {
+        $this->qualifier ??= new TikTokLeadQualificationService();
+    }
 
     public function syncForms(int $tenantId, int $connectionId, ?string $advertiserId = null): array
     {
@@ -169,7 +177,7 @@ class TikTokLeadGenService
         );
     }
 
-    public function syncLeads(int $tenantId, int $formId): array
+    public function syncLeads(int $tenantId, int $formId, string $syncType = 'manual'): array
     {
         $form = TikTokLeadForm::where('tenant_id', $tenantId)->findOrFail($formId);
         $connection = TikTokBusinessConnection::where('tenant_id', $tenantId)->findOrFail($form->tiktok_business_connection_id);
@@ -178,43 +186,143 @@ class TikTokLeadGenService
             throw new RuntimeException('Advertiser token missing. Re-authorize your TikTok Advertiser account.', 401);
         }
 
+        $startedAt = now();
         $isSandbox = (bool) config('services.tiktok_business.sandbox');
         $endpoint = $isSandbox
             ? self::BUSINESS_API . '/page/lead/mock/get/'
             : self::BUSINESS_API . '/lead/get/';
 
-        $query = [
-            'advertiser_id' => $form->advertiser_id,
-            'page_id' => $form->page_id,
-        ];
-        if (!$isSandbox) {
-            $query['lead_source'] = 'INSTANT_FORM';
-            $query['page'] = 1;
-            $query['page_size'] = 100;
-        }
-
-        $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
-            ->withHeaders(['Access-Token' => $connection->access_token])
-            ->get($endpoint, $query);
-
-        if (!$response->successful() || $response->json('code') !== 0) {
-            throw new RuntimeException($response->json('message') ?: 'Failed to retrieve TikTok leads.', $response->status() ?: 422);
-        }
-
-        $leads = (array) ($response->json('data.list') ?? $response->json('data.leads') ?? []);
+        $page = 1;
+        $maxPages = $isSandbox ? 1 : 25;
         $created = 0;
         $duplicates = 0;
+        $totalFetched = 0;
 
-        foreach ($leads as $lead) {
-            $result = $this->ingestLead($tenantId, $form, $lead, (bool) config('services.tiktok_business.sandbox'));
-            if ($result['duplicate']) {
-                $duplicates++;
-            } else {
-                $created++;
+        try {
+            do {
+                $query = [
+                    'advertiser_id' => $form->advertiser_id,
+                    'page_id' => $form->page_id,
+                ];
+                if (!$isSandbox) {
+                    $query['lead_source'] = 'INSTANT_FORM';
+                    $query['page'] = $page;
+                    $query['page_size'] = 100;
+                }
+
+                $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
+                    ->retry(2, 300, fn ($e) => $e instanceof \Illuminate\Http\Client\ConnectionException, throw: false)
+                    ->withHeaders(['Access-Token' => $connection->access_token])
+                    ->get($endpoint, $query);
+
+                if ($response->status() === 429) {
+                    throw new RuntimeException('TikTok Lead API rate limit reached. Retry shortly.', 429);
+                }
+
+                if (!$response->successful() || $response->json('code') !== 0) {
+                    throw new RuntimeException($response->json('message') ?: 'Failed to retrieve TikTok leads.', $response->status() ?: 422);
+                }
+
+                $leads = (array) ($response->json('data.list') ?? $response->json('data.leads') ?? []);
+                $totalFetched += count($leads);
+
+                foreach ($leads as $lead) {
+                    $result = $this->ingestLead($tenantId, $form, (array) $lead, $isSandbox);
+                    if ($result['duplicate']) {
+                        $duplicates++;
+                    } else {
+                        $created++;
+                    }
+                }
+
+                $pageInfo = (array) ($response->json('data.page_info') ?? []);
+                $totalPage = (int) ($pageInfo['total_page'] ?? 0);
+                $hasMore = !$isSandbox && (
+                    ($totalPage > 0 && $page < $totalPage)
+                    || (bool) ($response->json('data.has_more') ?? false)
+                    || ($totalPage === 0 && count($leads) === 100)
+                );
+                $page++;
+            } while ($hasMore && $page <= $maxPages);
+
+            $form->update(['last_synced_at' => now()]);
+
+            TikTokLeadSyncLog::create([
+                'tenant_id' => $tenantId,
+                'tiktok_business_connection_id' => $connection->id,
+                'sync_type' => $syncType,
+                'source_type' => 'instant_form',
+                'status' => 'success',
+                'fetched_count' => $totalFetched,
+                'created_count' => $created,
+                'duplicate_count' => $duplicates,
+                'started_at' => $startedAt,
+                'finished_at' => now(),
+            ]);
+
+            return ['created' => $created, 'duplicates' => $duplicates, 'total' => $totalFetched];
+        } catch (RuntimeException $e) {
+            TikTokLeadSyncLog::create([
+                'tenant_id' => $tenantId,
+                'tiktok_business_connection_id' => $connection->id,
+                'sync_type' => $syncType,
+                'source_type' => 'instant_form',
+                'status' => 'failed',
+                'fetched_count' => $totalFetched,
+                'created_count' => $created,
+                'duplicate_count' => $duplicates,
+                'error_message' => $e->getMessage(),
+                'started_at' => $startedAt,
+                'finished_at' => now(),
+            ]);
+            throw $e;
+        }
+    }
+
+    public function syncAllForTenant(int $tenantId, string $syncType = 'manual'): array
+    {
+        $advertiserConns = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'advertiser')
+            ->whereNotNull('access_token')
+            ->get();
+
+        $formsSynced = 0;
+        $leadsCreated = 0;
+        $duplicates = 0;
+        $errors = [];
+
+        foreach ($advertiserConns as $conn) {
+            try {
+                $formSync = $this->syncForms($tenantId, $conn->id);
+                $formsSynced += (int) ($formSync['synced'] ?? 0);
+            } catch (RuntimeException $e) {
+                $errors[] = "Advertiser {$conn->name}: {$e->getMessage()}";
             }
         }
 
-        return ['created' => $created, 'duplicates' => $duplicates, 'total' => count($leads)];
+        $forms = TikTokLeadForm::where('tenant_id', $tenantId)->get();
+        foreach ($forms as $form) {
+            try {
+                $res = $this->syncLeads($tenantId, $form->id, $syncType);
+                $leadsCreated += (int) ($res['created'] ?? 0);
+                $duplicates += (int) ($res['duplicates'] ?? 0);
+            } catch (RuntimeException $e) {
+                $errors[] = "Form {$form->name}: {$e->getMessage()}";
+            }
+        }
+
+        return [
+            'forms_synced' => $formsSynced,
+            'leads_created' => $leadsCreated,
+            'duplicates' => $duplicates,
+            'errors' => $errors,
+        ];
+    }
+
+    public function deleteLead(int $tenantId, int $submissionId): void
+    {
+        $submission = TikTokLeadSubmission::where('tenant_id', $tenantId)->findOrFail($submissionId);
+        $submission->delete();
     }
 
     public function createTestLead(int $tenantId, int $formId, array $leadData = []): array
@@ -461,9 +569,198 @@ class TikTokLeadGenService
             return ['ignored' => true, 'reason' => 'unknown_advertiser'];
         }
 
+        $eventKey = 'tt_lead:' . $advertiserId . ':' . $leadId;
+        $existingEvent = SocialWebhookEvent::where('platform', 'tiktok_leads')
+            ->where('event_id', $eventKey)
+            ->first();
+        if ($existingEvent && $existingEvent->processed) {
+            $existingSub = TikTokLeadSubmission::where('tenant_id', $tenantId)->where('lead_id', $leadId)->first();
+            return ['processed' => true, 'duplicate' => true, 'submission_id' => $existingSub?->id];
+        }
+
+        SocialWebhookEvent::updateOrCreate(
+            ['platform' => 'tiktok_leads', 'event_id' => $eventKey],
+            [
+                'tenant_id' => $tenantId,
+                'event_type' => 'lead_submission',
+                'sender_id' => $leadId,
+                'recipient_id' => $advertiserId,
+                'payload' => $payload,
+                'processed' => true,
+                'processed_at' => now(),
+            ]
+        );
+
         $ingested = $this->ingestLead($tenantId, $form, $entry, (bool) ($entry['is_test'] ?? false), $advertiserId, $pageId);
 
         return ['processed' => true, 'duplicate' => $ingested['duplicate'], 'submission_id' => $ingested['submission']->id];
+    }
+
+    /**
+     * Unified lead ingestion for Instant Forms, Direct Messages, Messaging Ads, Organic inquiries, and Comments.
+     * Deduplication priority: 1) platform_lead_id, 2) platform_user_id within account, 3) normalized phone, 4) normalized email.
+     */
+    public function ingestInboundLead(int $tenantId, array $data): array
+    {
+        $platformLeadId = trim((string) ($data['lead_id'] ?? ''));
+        $platformAccountId = trim((string) ($data['platform_account_id'] ?? ''));
+        $platformUserId = trim((string) ($data['platform_user_id'] ?? ''));
+        $rawPhone = isset($data['phone']) ? trim((string) $data['phone']) : null;
+        $rawEmail = isset($data['email']) ? strtolower(trim((string) $data['email'])) : null;
+        $phoneNorm = $this->normalizePhone($rawPhone);
+        $emailNorm = $rawEmail && filter_var($rawEmail, FILTER_VALIDATE_EMAIL) ? $rawEmail : null;
+
+        // 1. Exact platform_lead_id match
+        if ($platformLeadId !== '') {
+            $byLeadId = TikTokLeadSubmission::where('tenant_id', $tenantId)
+                ->where('lead_id', $platformLeadId)
+                ->first();
+            if ($byLeadId) {
+                return ['duplicate' => true, 'submission' => $byLeadId, 'contact_id' => $byLeadId->contact_id];
+            }
+        }
+
+        // 2. platform_user_id within connected TikTok account
+        if ($platformUserId !== '' && $platformAccountId !== '') {
+            $byPlatformUser = TikTokLeadSubmission::where('tenant_id', $tenantId)
+                ->where('platform_account_id', $platformAccountId)
+                ->where('platform_user_id', $platformUserId)
+                ->first();
+            if ($byPlatformUser) {
+                if (!empty($data['message']) && empty($byPlatformUser->message)) {
+                    $byPlatformUser->update(['message' => mb_substr((string) $data['message'], 0, 2000)]);
+                }
+                return ['duplicate' => true, 'submission' => $byPlatformUser, 'contact_id' => $byPlatformUser->contact_id];
+            }
+        }
+
+        $submission = DB::transaction(function () use ($tenantId, $data, $platformLeadId, $platformAccountId, $platformUserId, $rawPhone, $phoneNorm, $emailNorm) {
+            // 3 & 4. Match existing CRM Contact by normalized phone then normalized email (never by name alone)
+            $hasPhoneNorm = Schema::hasColumn('contacts', 'phone_normalized');
+            $hasEmailNorm = Schema::hasColumn('contacts', 'email_normalized');
+            $hasFirstLast = Schema::hasColumn('contacts', 'first_name') && Schema::hasColumn('contacts', 'last_name');
+            $hasSource = Schema::hasColumn('contacts', 'source');
+
+            $contact = null;
+            if ($phoneNorm !== '') {
+                $contact = Contact::where('tenant_id', $tenantId)
+                    ->where(function ($q) use ($phoneNorm, $rawPhone, $hasPhoneNorm) {
+                        $q->where('phone', $rawPhone);
+                        if ($hasPhoneNorm) {
+                            $q->orWhere('phone_normalized', $phoneNorm);
+                        }
+                    })
+                    ->first();
+            }
+            if (!$contact && $emailNorm !== null) {
+                $contact = Contact::where('tenant_id', $tenantId)
+                    ->where(function ($q) use ($emailNorm, $hasEmailNorm) {
+                        $q->where('email', $emailNorm);
+                        if ($hasEmailNorm) {
+                            $q->orWhere('email_normalized', $emailNorm);
+                        }
+                    })
+                    ->first();
+            }
+
+            $fullName = trim((string) ($data['full_name'] ?? ''));
+            $leadSource = (string) ($data['lead_source'] ?? 'TikTok → Instant Form');
+
+            if (!$contact) {
+                $createAttrs = [
+                    'tenant_id' => $tenantId,
+                    'name' => mb_substr($fullName !== '' ? $fullName : 'TikTok Lead', 0, 255),
+                    'phone' => (string) ($rawPhone ?? ''),
+                    'email' => $emailNorm,
+                    'notes' => 'Source: ' . $leadSource,
+                ];
+                if ($hasFirstLast) {
+                    $createAttrs['first_name'] = isset($data['first_name']) ? mb_substr((string) $data['first_name'], 0, 120) : null;
+                    $createAttrs['last_name'] = isset($data['last_name']) ? mb_substr((string) $data['last_name'], 0, 120) : null;
+                }
+                if ($hasPhoneNorm) {
+                    $createAttrs['phone_normalized'] = $phoneNorm !== '' ? $phoneNorm : null;
+                }
+                if ($hasEmailNorm) {
+                    $createAttrs['email_normalized'] = $emailNorm;
+                }
+                if ($hasSource) {
+                    $createAttrs['source'] = 'tiktok';
+                }
+                $contact = Contact::create($createAttrs);
+            } else {
+                $contactUpdates = [];
+                if ($fullName !== '' && ($contact->name === 'TikTok Lead' || empty($contact->name))) {
+                    $contactUpdates['name'] = mb_substr($fullName, 0, 255);
+                }
+                if ($emailNorm && empty($contact->email)) {
+                    $contactUpdates['email'] = $emailNorm;
+                    if ($hasEmailNorm) {
+                        $contactUpdates['email_normalized'] = $emailNorm;
+                    }
+                }
+                if ($rawPhone && empty($contact->phone)) {
+                    $contactUpdates['phone'] = $rawPhone;
+                    if ($hasPhoneNorm) {
+                        $contactUpdates['phone_normalized'] = $phoneNorm ?: null;
+                    }
+                }
+                if (!empty($contactUpdates)) {
+                    $contact->update($contactUpdates);
+                }
+            }
+
+            $tag = Tag::firstOrCreate(['tenant_id' => $tenantId, 'name' => $leadSource]);
+            $contact->tags()->syncWithoutDetaching([$tag->id]);
+
+            $resolvedLeadId = $platformLeadId !== ''
+                ? $platformLeadId
+                : ('tt_' . ($data['source_type'] ?? 'lead') . '_' . sha1($tenantId . '|' . $platformAccountId . '|' . ($platformUserId ?: uniqid('', true))));
+
+            return TikTokLeadSubmission::create([
+                'tenant_id' => $tenantId,
+                'platform' => 'tiktok',
+                'tiktok_lead_form_id' => $data['tiktok_lead_form_id'] ?? null,
+                'platform_account_id' => $platformAccountId !== '' ? $platformAccountId : null,
+                'platform_user_id' => $platformUserId !== '' ? $platformUserId : null,
+                'advertiser_id' => (string) ($data['advertiser_id'] ?? ''),
+                'page_id' => (string) ($data['page_id'] ?? ''),
+                'lead_id' => $resolvedLeadId,
+                'platform_conversation_id' => $data['platform_conversation_id'] ?? null,
+                'social_conversation_id' => $data['social_conversation_id'] ?? null,
+                'lead_source' => $leadSource,
+                'source_type' => (string) ($data['source_type'] ?? 'instant_form'),
+                'campaign_id' => $data['campaign_id'] ?? null,
+                'campaign_name' => $data['campaign_name'] ?? null,
+                'ad_group_id' => $data['ad_group_id'] ?? null,
+                'ad_id' => $data['ad_id'] ?? null,
+                'ad_name' => $data['ad_name'] ?? null,
+                'form_name' => $data['form_name'] ?? null,
+                'full_name' => $fullName !== '' ? mb_substr($fullName, 0, 255) : null,
+                'email' => $emailNorm,
+                'phone' => $rawPhone ?: null,
+                'country' => $data['country'] ?? null,
+                'state' => $data['state'] ?? null,
+                'city' => $data['city'] ?? null,
+                'postal_code' => $data['postal_code'] ?? null,
+                'message' => isset($data['message']) ? mb_substr((string) $data['message'], 0, 4000) : null,
+                'custom_fields' => $data['custom_fields'] ?? null,
+                'contact_id' => $contact->id,
+                'is_test' => (bool) ($data['is_test'] ?? false),
+                'payload' => (array) ($data['raw_payload'] ?? []),
+                'status' => 'processed',
+                'lead_status' => 'new',
+                'processed_at' => now(),
+            ]);
+        });
+
+        try {
+            $submission = $this->qualifier->qualify($submission);
+        } catch (\Throwable) {
+            // Qualification failure should never block lead ingestion
+        }
+
+        return ['duplicate' => false, 'submission' => $submission, 'contact_id' => $submission->contact_id];
     }
 
     private function ingestLead(int $tenantId, ?TikTokLeadForm $form, array $lead, bool $isTest, ?string $advertiserId = null, ?string $pageId = null): array
@@ -473,69 +770,83 @@ class TikTokLeadGenService
             throw new RuntimeException('Lead payload missing lead_id.', 422);
         }
 
-        $existing = TikTokLeadSubmission::where('tenant_id', $tenantId)->where('lead_id', $leadId)->first();
-        if ($existing) {
-            return ['duplicate' => true, 'submission' => $existing, 'contact_id' => $existing->contact_id];
-        }
+        $extracted = $this->extractFieldsWithCustom($lead);
+        $fields = $extracted['standard'];
+        $phone = $fields['phone_number'] ?? $fields['phone'] ?? null;
+        $email = $fields['email'] ?? null;
+        $firstName = $fields['first_name'] ?? null;
+        $lastName = $fields['last_name'] ?? null;
+        $fullName = $fields['full_name'] ?? $fields['name'] ?? trim(($firstName ?? '') . ' ' . ($lastName ?? ''));
 
-        return DB::transaction(function () use ($tenantId, $form, $lead, $leadId, $isTest, $advertiserId, $pageId) {
-            $fields = $this->extractFields($lead);
-            $phone = $fields['phone_number'] ?? $fields['phone'] ?? null;
-            $email = $fields['email'] ?? null;
-            $name = $fields['full_name'] ?? $fields['name'] ?? trim(($fields['first_name'] ?? '') . ' ' . ($fields['last_name'] ?? '')) ?: 'TikTok Lead';
+        $resolvedAdvId = $form?->advertiser_id ?? ($advertiserId ?: (string) ($lead['advertiser_id'] ?? ''));
+        $resolvedPageId = $form?->page_id ?? ($pageId ?: (string) ($lead['page_id'] ?? ''));
 
-            $contact = null;
-            if ($phone || $email) {
-                $contact = Contact::where('tenant_id', $tenantId)
-                    ->where(function ($q) use ($phone, $email) {
-                        if ($phone) $q->orWhere('phone', $phone);
-                        if ($email) $q->orWhere('email', $email);
-                    })->first();
-            }
-
-            if (!$contact) {
-                $contact = Contact::create([
-                    'tenant_id' => $tenantId,
-                    'name' => mb_substr((string) $name, 0, 255),
-                    'phone' => (string) ($phone ?? ''),
-                    'email' => $email,
-                    'notes' => 'Source: TikTok Lead Ads',
-                ]);
-            }
-
-            $tag = Tag::firstOrCreate(['tenant_id' => $tenantId, 'name' => 'TikTok Lead Ads']);
-            $contact->tags()->syncWithoutDetaching([$tag->id]);
-
-            $submission = TikTokLeadSubmission::create([
-                'tenant_id' => $tenantId,
-                'tiktok_lead_form_id' => $form?->id,
-                'advertiser_id' => $form?->advertiser_id ?? ($advertiserId ?: ''),
-                'page_id' => $form?->page_id ?? ($pageId ?: ''),
-                'lead_id' => $leadId,
-                'contact_id' => $contact->id,
-                'is_test' => $isTest,
-                'payload' => $lead,
-                'status' => 'processed',
-                'processed_at' => now(),
-            ]);
-
-            return ['duplicate' => false, 'submission' => $submission, 'contact_id' => $contact->id];
-        });
+        return $this->ingestInboundLead($tenantId, [
+            'tiktok_lead_form_id' => $form?->id,
+            'platform_account_id' => $resolvedAdvId,
+            'platform_user_id' => $lead['user_id'] ?? $lead['open_id'] ?? null,
+            'advertiser_id' => $resolvedAdvId,
+            'page_id' => $resolvedPageId,
+            'lead_id' => $leadId,
+            'lead_source' => 'TikTok → Instant Form',
+            'source_type' => 'instant_form',
+            'campaign_id' => $lead['campaign_id'] ?? null,
+            'campaign_name' => $lead['campaign_name'] ?? null,
+            'ad_group_id' => $lead['adgroup_id'] ?? $lead['ad_group_id'] ?? null,
+            'ad_id' => $lead['ad_id'] ?? null,
+            'ad_name' => $lead['ad_name'] ?? null,
+            'form_name' => $form?->name ?? ($lead['page_name'] ?? null),
+            'full_name' => $fullName,
+            'first_name' => $firstName,
+            'last_name' => $lastName,
+            'email' => $email,
+            'phone' => $phone,
+            'country' => $fields['country'] ?? null,
+            'state' => $fields['state'] ?? $fields['province'] ?? null,
+            'city' => $fields['city'] ?? null,
+            'postal_code' => $fields['postal_code'] ?? $fields['zip_code'] ?? $fields['zip'] ?? null,
+            'custom_fields' => $extracted['custom'],
+            'is_test' => $isTest,
+            'raw_payload' => $lead,
+        ]);
     }
 
-    private function extractFields(array $lead): array
+    private function extractFieldsWithCustom(array $lead): array
     {
-        $map = [];
+        $standardKeys = [
+            'full_name', 'name', 'first_name', 'last_name',
+            'email', 'phone_number', 'phone',
+            'country', 'state', 'province', 'city',
+            'postal_code', 'zip_code', 'zip',
+        ];
+        $standard = [];
+        $custom = [];
+
         foreach ((array) ($lead['field_data'] ?? $lead['lead_data'] ?? []) as $item) {
             if (!is_array($item)) {
                 continue;
             }
-            $key = strtolower((string) ($item['field_name'] ?? $item['name'] ?? ''));
+            $rawKey = trim((string) ($item['field_name'] ?? $item['name'] ?? ''));
+            $key = strtolower($rawKey);
             $val = $item['field_value'] ?? ($item['values'][0] ?? null);
-            if ($key !== '' && $val !== null) {
-                $map[$key] = (string) $val;
+            if ($key === '' || $val === null || $val === '') {
+                continue;
+            }
+            if (in_array($key, $standardKeys, true)) {
+                $standard[$key] = (string) $val;
+            } else {
+                $custom[$rawKey] = (string) $val;
             }
         }
-        return $map;
+
+        return ['standard' => $standard, 'custom' => $custom];
+    }
+
+    private function normalizePhone(?string $phone): string
+    {
+        if (!$phone) {
+            return '';
+        }
+        return preg_replace('/[^0-9+]/', '', trim($phone)) ?? '';
     }
 }

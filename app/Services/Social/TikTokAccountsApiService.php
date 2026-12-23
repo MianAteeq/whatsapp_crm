@@ -839,6 +839,52 @@ class TikTokAccountsApiService
         };
     }
 
+    /**
+     * Promote a qualified TikTok video comment into a CRM lead (never treats every comment as a lead).
+     */
+    public function promoteCommentToLead(int $tenantId, SocialComment $comment): array
+    {
+        $connId = (int) ($comment->metadata['tiktok_business_connection_id'] ?? 0);
+        $connection = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'accounts_api')
+            ->find($connId);
+
+        $text = (string) $comment->message;
+        $email = preg_match('/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', $text, $m) ? strtolower($m[0]) : null;
+        $phone = preg_match('/(?:\+?\d[\d\s\-()]{7,18}\d)/', $text, $pm) ? trim($pm[0]) : null;
+
+        $linkedConv = \App\Models\SocialConversation::where('tenant_id', $tenantId)
+            ->where('platform', 'tiktok_business')
+            ->where('participant_id', (string) ($comment->commenter_id ?? ''))
+            ->first();
+
+        return app(TikTokLeadGenService::class)->ingestInboundLead($tenantId, [
+            'platform_account_id' => $connection?->account_id ?? (string) ($comment->metadata['business_id'] ?? ''),
+            'platform_user_id' => (string) ($comment->commenter_id ?: ('comment_' . $comment->comment_id)),
+            'platform_conversation_id' => $linkedConv?->platform_conversation_id,
+            'social_conversation_id' => $linkedConv?->id,
+            'lead_id' => 'tt_comment_' . $comment->comment_id,
+            'lead_source' => 'TikTok → Organic',
+            'source_type' => 'comment',
+            'full_name' => $comment->commenter_name ?: null,
+            'email' => $email,
+            'phone' => $phone,
+            'message' => $text,
+            'custom_fields' => array_filter([
+                'video_id' => $comment->post_id,
+                'comment_id' => $comment->comment_id,
+                'comment_created_at' => $comment->created_time?->toIso8601String(),
+            ]),
+            'raw_payload' => [
+                'comment_id' => $comment->comment_id,
+                'video_id' => $comment->post_id,
+                'commenter_id' => $comment->commenter_id,
+                'commenter_name' => $comment->commenter_name,
+                'message' => $text,
+            ],
+        ]);
+    }
+
     private function request(string $method, string $path, #[\SensitiveParameter] string $accessToken, array $params = []): Response
     {
         $client = Http::acceptJson()

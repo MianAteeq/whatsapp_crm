@@ -8,11 +8,13 @@ use App\Models\TikTokBusinessConnection;
 use App\Models\TikTokBusinessUrlProperty;
 use App\Models\TikTokLeadForm;
 use App\Models\TikTokLeadSubmission;
+use App\Models\TikTokLeadSyncLog;
 use App\Models\User;
 use App\Services\Social\TikTokAccountsApiService;
 use App\Services\Social\TikTokBusinessMessagingService;
 use App\Services\Social\TikTokBusinessOAuth;
 use App\Services\Social\TikTokLeadGenService;
+use App\Services\Social\TikTokLeadQualificationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -974,24 +976,213 @@ class TikTokBusinessController extends Controller
     public function listLeadSubmissions(Request $request)
     {
         $tenantId = $this->tenant($request);
-        $query = TikTokLeadSubmission::with(['form:id,name,page_id', 'contact:id,name,phone,email'])
-            ->where('tenant_id', $tenantId);
+        $query = TikTokLeadSubmission::with([
+            'form:id,name,page_id',
+            'contact:id,name,phone,email',
+            'assignedUser:id,name,email',
+            'conversation:id,platform_conversation_id,last_message_preview,last_message_at',
+        ])->where('tenant_id', $tenantId);
 
         if ($request->filled('search')) {
             $s = '%' . trim((string) $request->query('search')) . '%';
             $query->where(function ($q) use ($s) {
                 $q->where('lead_id', 'like', $s)
+                    ->orWhere('full_name', 'like', $s)
+                    ->orWhere('email', 'like', $s)
+                    ->orWhere('phone', 'like', $s)
+                    ->orWhere('campaign_name', 'like', $s)
+                    ->orWhere('message', 'like', $s)
                     ->orWhereHas('contact', fn ($cq) => $cq->where('name', 'like', $s)->orWhere('email', 'like', $s)->orWhere('phone', 'like', $s));
             });
         }
         if ($request->filled('form_id')) {
             $query->where('tiktok_lead_form_id', (int) $request->query('form_id'));
         }
+        if ($request->filled('source_type')) {
+            $query->where('source_type', (string) $request->query('source_type'));
+        }
+        if ($request->filled('lead_status')) {
+            $query->where('lead_status', (string) $request->query('lead_status'));
+        }
+        if ($request->filled('account_id')) {
+            $query->where('platform_account_id', (string) $request->query('account_id'));
+        }
+        if ($request->filled('campaign')) {
+            $c = (string) $request->query('campaign');
+            $query->where(fn ($q) => $q->where('campaign_name', $c)->orWhere('campaign_id', $c));
+        }
+        if ($request->filled('assigned_user_id')) {
+            $query->where('assigned_user_id', (int) $request->query('assigned_user_id'));
+        }
+        if ($request->query('qualified') === 'yes') {
+            $query->where('ai_score', '>=', 70);
+        } elseif ($request->query('qualified') === 'no') {
+            $query->where(fn ($q) => $q->whereNull('ai_score')->orWhere('ai_score', '<', 70));
+        }
+        if ($request->filled('date_from')) {
+            $query->whereDate('created_at', '>=', (string) $request->query('date_from'));
+        }
+        if ($request->filled('date_to')) {
+            $query->whereDate('created_at', '<=', (string) $request->query('date_to'));
+        }
 
         return response()->json([
             'success' => true,
             'data' => $query->orderByDesc('created_at')->paginate(25),
         ]);
+    }
+
+    public function leadsDashboard(Request $request, TikTokBusinessOAuth $oauth)
+    {
+        $tenantId = $this->tenant($request);
+        $base = TikTokLeadSubmission::where('tenant_id', $tenantId);
+
+        $bySource = (clone $base)->selectRaw('source_type, COUNT(*) as total')->groupBy('source_type')->pluck('total', 'source_type');
+        $byStatus = (clone $base)->selectRaw('lead_status, COUNT(*) as total')->groupBy('lead_status')->pluck('total', 'lead_status');
+
+        $connections = TikTokBusinessConnection::where('tenant_id', $tenantId)->get();
+        $advConn = $connections->where('connection_type', 'advertiser')->first();
+        $msgConn = $connections->where('connection_type', 'messaging_account')->first();
+        $accConn = $connections->where('connection_type', 'accounts_api')->first();
+
+        $advScopes = array_map('strval', (array) ($advConn?->granted_scopes ?? []));
+        $accScopes = array_map('strtolower', (array) ($accConn?->granted_scopes ?? []));
+
+        $capabilities = [
+            [
+                'feature' => 'Instant Lead Generation Forms',
+                'api_access' => $advConn && in_array('18000000', $advScopes, true) ? 'connected' : 'authorization_required',
+                'permission_status' => in_array('18000000', $advScopes, true) ? 'Granted (Lead Management 18000000)' : 'Missing Lead Management scope',
+                'account_eligibility' => $advConn ? 'Advertiser ' . ($advConn->advertiser_ids[0] ?? $advConn->account_id) : 'Not connected',
+                'implementation_status' => 'Implemented (Forms, Polling, Webhooks, Tasks)',
+                'missing_approval' => $advConn ? null : 'Authorize Advertiser account',
+            ],
+            [
+                'feature' => 'TikTok Direct Messages & Messaging Ads',
+                'api_access' => config('services.tiktok_business.messaging_approved') && $msgConn ? 'connected' : 'pending_app_approval',
+                'permission_status' => config('services.tiktok_business.messaging_approved') ? 'Approved' : 'Pending TikTok Business Messaging API Approval',
+                'account_eligibility' => $msgConn ? $msgConn->name : 'Requires Business Messaging solution activation',
+                'implementation_status' => 'Webhook & Conversation Sync Ready',
+                'missing_approval' => config('services.tiktok_business.messaging_approved') ? null : 'Business Messaging API (im.message.read, im.message.send)',
+            ],
+            [
+                'feature' => 'Comment-to-Lead Inquiry Capture',
+                'api_access' => $accConn && in_array('comment.list', $accScopes, true) ? 'connected' : 'authorization_required',
+                'permission_status' => in_array('comment.list', $accScopes, true) ? 'Granted (comment.list)' : 'Missing comment.list scope',
+                'account_eligibility' => $accConn ? ('@' . ($accConn->username ?: $accConn->name)) : 'Not connected',
+                'implementation_status' => 'Implemented (Opt-in Comment Promotion)',
+                'missing_approval' => null,
+            ],
+            [
+                'feature' => 'Organic Profile Inquiries (Non-DM)',
+                'api_access' => 'unavailable',
+                'permission_status' => 'No Official TikTok API Endpoint',
+                'account_eligibility' => 'Not exposed by TikTok Business API',
+                'implementation_status' => 'Captured via DM or Comments when available',
+                'missing_approval' => 'TikTok does not provide a separate profile inquiry API',
+            ],
+        ];
+
+        $campaigns = (clone $base)
+            ->whereNotNull('campaign_name')
+            ->where('campaign_name', '!=', '')
+            ->select('campaign_name')
+            ->distinct()
+            ->pluck('campaign_name')
+            ->values();
+
+        $agents = User::where('tenant_id', $tenantId)
+            ->select('id', 'name', 'email')
+            ->orderBy('name')
+            ->get();
+
+        $syncLogs = TikTokLeadSyncLog::where('tenant_id', $tenantId)
+            ->latest('id')
+            ->limit(10)
+            ->get();
+
+        return response()->json([
+            'success' => true,
+            'metrics' => [
+                'total' => (int) $bySource->sum(),
+                'instant_form' => (int) ($bySource['instant_form'] ?? 0),
+                'direct_message' => (int) ($bySource['direct_message'] ?? 0),
+                'messaging_ad' => (int) ($bySource['messaging_ad'] ?? 0),
+                'organic' => (int) (($bySource['organic'] ?? 0) + ($bySource['comment'] ?? 0)),
+                'new' => (int) ($byStatus['new'] ?? 0),
+                'qualified' => (int) (($byStatus['qualified'] ?? 0) + (clone $base)->where('ai_score', '>=', 70)->where('lead_status', '!=', 'qualified')->count()),
+                'converted' => (int) ($byStatus['converted'] ?? 0),
+            ],
+            'capabilities' => $capabilities,
+            'campaigns' => $campaigns,
+            'agents' => $agents,
+            'accounts' => $connections->map(fn ($c) => [
+                'account_id' => $c->connection_type === 'advertiser' ? ($c->advertiser_ids[0] ?? $c->account_id) : $c->account_id,
+                'name' => $c->name,
+                'connection_type' => $c->connection_type,
+            ])->values(),
+            'sync_logs' => $syncLogs,
+            'last_synced_at' => $syncLogs->first()?->finished_at?->toIso8601String(),
+        ]);
+    }
+
+    public function syncAllLeads(Request $request, TikTokLeadGenService $leads)
+    {
+        try {
+            return response()->json(['success' => true] + $leads->syncAllForTenant($this->tenant($request), 'manual'));
+        } catch (RuntimeException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
+        }
+    }
+
+    public function updateLeadSubmission(Request $request, int $id)
+    {
+        $tenantId = $this->tenant($request);
+        $lead = TikTokLeadSubmission::where('tenant_id', $tenantId)->findOrFail($id);
+
+        $validated = $request->validate([
+            'lead_status' => ['sometimes', 'in:new,contacted,interested,qualified,follow_up,converted,lost'],
+            'assigned_user_id' => ['sometimes', 'nullable', 'integer'],
+        ]);
+
+        if (array_key_exists('assigned_user_id', $validated) && $validated['assigned_user_id'] !== null) {
+            User::where('tenant_id', $tenantId)->findOrFail((int) $validated['assigned_user_id']);
+        }
+
+        $lead->update($validated);
+
+        return response()->json([
+            'success' => true,
+            'data' => $lead->fresh(['form:id,name,page_id', 'contact:id,name,phone,email', 'assignedUser:id,name,email']),
+        ]);
+    }
+
+    public function qualifyLeadSubmission(Request $request, int $id, TikTokLeadQualificationService $qualifier)
+    {
+        $lead = TikTokLeadSubmission::where('tenant_id', $this->tenant($request))->findOrFail($id);
+        $qualified = $qualifier->qualify($lead);
+
+        return response()->json([
+            'success' => true,
+            'data' => $qualified->load(['form:id,name,page_id', 'contact:id,name,phone,email', 'assignedUser:id,name,email']),
+        ]);
+    }
+
+    public function deleteLeadSubmission(Request $request, int $id, TikTokLeadGenService $leads)
+    {
+        $leads->deleteLead($this->tenant($request), $id);
+        return response()->json(['success' => true]);
+    }
+
+    public function promoteCommentToLead(Request $request, int $commentId, TikTokAccountsApiService $accountsApi)
+    {
+        $tenantId = $this->tenant($request);
+        $comment = SocialComment::where('tenant_id', $tenantId)
+            ->where('platform', 'tiktok_business')
+            ->findOrFail($commentId);
+
+        $res = $accountsApi->promoteCommentToLead($tenantId, $comment);
+        return response()->json(['success' => true] + $res);
     }
 
     private function buildPayload(int $tenantId, TikTokBusinessOAuth $oauth, ?TikTokAccountsApiService $accountsApi = null): array
