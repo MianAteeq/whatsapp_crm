@@ -259,7 +259,7 @@ class TikTokAccountsApiService
         $query = [
             'business_id' => $connection->account_id,
             'video_id' => $videoId,
-            'include_replies' => true,
+            'include_replies' => 'true',
             'max_count' => 30,
         ];
         if ($cursor !== null && $cursor !== '') {
