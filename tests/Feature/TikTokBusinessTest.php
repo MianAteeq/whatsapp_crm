@@ -1268,6 +1268,76 @@ class TikTokBusinessTest extends TestCase
             });
     }
 
+    public function test_sync_leads_falls_back_when_library_id_and_advertiser_id_fail_together(): void
+    {
+        $user = $this->user();
+
+        $advConn = TikTokBusinessConnection::create([
+            'tenant_id' => $user->tenant_id,
+            'connection_type' => 'advertiser',
+            'account_id' => '7404096356295557121',
+            'name' => 'drhealthclinic',
+            'access_token' => 'adv-token-lib-fallback',
+            'advertiser_ids' => ['7404096356295557121'],
+            'granted_scopes' => ['18000000', '12000000', '6'],
+            'status' => 'connected',
+        ]);
+
+        $form = TikTokLeadForm::create([
+            'tenant_id' => $user->tenant_id,
+            'tiktok_business_connection_id' => $advConn->id,
+            'advertiser_id' => '7404096356295557121',
+            'library_id' => '7721041110919790869',
+            'page_id' => 'form-skin-1',
+            'name' => 'قسم البشرة',
+            'status' => 'active',
+        ]);
+
+        config(['services.tiktok_business.sandbox' => false]);
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/advertiser/info/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => [['advertiser_id' => '7404096356295557121', 'role' => 'ADMIN', 'country' => 'SA']]],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/lead/get/*' => function (\Illuminate\Http\Client\Request $request) {
+                $data = $request->data();
+                if (!empty($data['advertiser_id']) && !empty($data['library_id'])) {
+                    return Http::response([
+                        'code' => 40002,
+                        'message' => 'The value:{library_id} is invalid for the associated parameter {advertiser_id}.',
+                    ]);
+                }
+
+                if (!empty($data['advertiser_id']) && empty($data['library_id'])) {
+                    return Http::response([
+                        'code' => 0,
+                        'data' => [
+                            'list' => [[
+                                'lead_id' => 'sa-lead-101',
+                                'field_data' => [
+                                    ['field_name' => 'full_name', 'field_value' => 'محمد'],
+                                    ['field_name' => 'phone_number', 'field_value' => '+966500000101'],
+                                ],
+                            ]],
+                            'page_info' => ['page' => 1, 'page_size' => 100, 'total_page' => 1, 'total_number' => 1],
+                        ],
+                    ]);
+                }
+
+                return Http::response(['code' => 0, 'data' => ['list' => []]]);
+            },
+        ]);
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson(self::API . '/leads/forms/' . $form->id . '/sync')
+            ->assertOk()
+            ->assertJsonPath('created', 1)
+            ->assertJsonPath('total', 1);
+
+        $this->assertSame(1, TikTokLeadSubmission::where('lead_id', 'sa-lead-101')->count());
+    }
+
     private function user(): User
     {
         $tenant = DB::table('tenants')->insertGetId(['name' => 'Test Tenant']);

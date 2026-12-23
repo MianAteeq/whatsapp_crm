@@ -50,6 +50,7 @@ class TikTokLeadGenService
 
         $synced = 0;
         $leadsSynced = 0;
+        $leadSyncErrors = [];
         $lastRequestId = null;
         foreach ($advertisers as $advId) {
             $advInfo = $this->fetchAdvertiserInfo($connection->access_token, (string) $advId);
@@ -158,8 +159,12 @@ class TikTokLeadGenService
                     try {
                         $leadRes = $this->syncLeads($tenantId, $formModel->id, 'manual');
                         $leadsSynced += (int) ($leadRes['created'] ?? 0);
-                    } catch (RuntimeException) {
-                        // Continue syncing remaining forms
+                    } catch (RuntimeException $e) {
+                        $leadSyncErrors[] = [
+                            'form_id' => $formModel->page_id,
+                            'form_name' => $formModel->name,
+                            'error' => $e->getMessage(),
+                        ];
                     }
                 }
                 continue;
@@ -208,8 +213,12 @@ class TikTokLeadGenService
                     $leadRes = $this->syncLeads($tenantId, $form->id, 'manual');
                     $synced++;
                     $leadsSynced += (int) ($leadRes['created'] ?? 0);
-                } catch (RuntimeException) {
-                    // Continue syncing remaining forms
+                } catch (RuntimeException $e) {
+                    $leadSyncErrors[] = [
+                        'form_id' => $form->page_id,
+                        'form_name' => $form->name,
+                        'error' => $e->getMessage(),
+                    ];
                 }
             }
         }
@@ -217,6 +226,7 @@ class TikTokLeadGenService
         return [
             'synced' => $synced,
             'leads_synced' => $leadsSynced,
+            'lead_sync_errors' => $leadSyncErrors,
             'status' => $synced === 0 ? 'zero_available_data' : 'connected',
             'message' => $synced === 0
                 ? 'Advertiser authorized, but TikTok returned 0 Instant Forms for this ad account.'
@@ -280,40 +290,59 @@ class TikTokLeadGenService
 
         $page = 1;
         $maxPages = $isSandbox ? 1 : 25;
+        $pageSize = 100;
         $created = 0;
         $duplicates = 0;
         $totalFetched = 0;
+        $queryMode = 'both';
 
         try {
             do {
-                $query = array_filter([
-                    'advertiser_id' => $form->advertiser_id,
-                    'library_id' => $form->library_id,
-                    'page_id' => $form->page_id,
-                ], fn ($v) => $v !== null && $v !== '');
-                if (!$isSandbox) {
-                    $query['lead_source'] = 'INSTANT_FORM';
-                    $query['page'] = $page;
-                    $query['page_size'] = 100;
+                if ($page === 1) {
+                    $probe = $this->fetchLeadGetFirstPage(
+                        $path,
+                        $connection->access_token,
+                        (string) $form->advertiser_id,
+                        $form->library_id ? (string) $form->library_id : null,
+                        (string) $form->page_id,
+                        $region,
+                        $isSandbox,
+                        $pageSize
+                    );
+                    $queryMode = $probe['mode'];
+                    $response = $probe['response'];
+                    $leads = $probe['leads'];
+                    $pageInfo = $probe['page_info'];
+                } else {
+                    $query = $this->buildLeadGetQuery(
+                        (string) $form->advertiser_id,
+                        $form->library_id ? (string) $form->library_id : null,
+                        (string) $form->page_id,
+                        $queryMode,
+                        $isSandbox,
+                        $page,
+                        $pageSize
+                    );
+
+                    $response = $this->leadHttpGet($path, $connection->access_token, $query, $region);
+                    $leads = $response->successful() && $response->json('code') === 0
+                        ? (array) ($response->json('data.list') ?? $response->json('data.leads') ?? [])
+                        : [];
+                    $pageInfo = (array) ($response->json('data.page_info') ?? []);
+
+                    $this->logLeadApiCall($path, [
+                        'advertiser_id' => $form->advertiser_id,
+                        'form_id' => $form->page_id,
+                        'library_id' => $query['library_id'] ?? null,
+                        'query_mode' => $queryMode,
+                        'region' => $region,
+                        'http_status' => $response->status(),
+                        'tiktok_code' => $response->json('code'),
+                        'tiktok_message' => $response->json('message'),
+                        'record_count' => count($leads),
+                        'pagination' => $pageInfo ?: ['page' => $page, 'page_size' => $isSandbox ? null : $pageSize],
+                    ]);
                 }
-
-                $response = $this->leadHttpGet($path, $connection->access_token, $query, $region);
-                $leads = $response->successful() && $response->json('code') === 0
-                    ? (array) ($response->json('data.list') ?? $response->json('data.leads') ?? [])
-                    : [];
-                $pageInfo = (array) ($response->json('data.page_info') ?? []);
-
-                $this->logLeadApiCall($path, [
-                    'advertiser_id' => $form->advertiser_id,
-                    'form_id' => $form->page_id,
-                    'library_id' => $form->library_id,
-                    'region' => $region,
-                    'http_status' => $response->status(),
-                    'tiktok_code' => $response->json('code'),
-                    'tiktok_message' => $response->json('message'),
-                    'record_count' => count($leads),
-                    'pagination' => $pageInfo ?: ['page' => $page, 'page_size' => $isSandbox ? null : 100],
-                ]);
 
                 if ($response->status() === 429) {
                     throw new RuntimeException('TikTok Lead API rate limit reached. Retry shortly.', 429);
@@ -1087,33 +1116,20 @@ class TikTokLeadGenService
                 'record_count' => count((array) ($fieldRes->json('data.list') ?? $fieldRes->json('data') ?? [])),
             ];
 
-            // Test /lead/get/
-            $leadRes = $this->leadHttpGet('/lead/get/', $connection->access_token, array_filter([
-                'advertiser_id' => $advId,
-                'library_id' => $firstForm['library_id'],
-                'page_id' => $firstForm['page_id'],
-                'lead_source' => 'INSTANT_FORM',
-                'page' => 1,
-                'page_size' => 50,
-            ], fn ($v) => $v !== null && $v !== ''), $region);
-
-            $leadRows = $leadRes->successful() && $leadRes->json('code') === 0
-                ? (array) ($leadRes->json('data.list') ?? $leadRes->json('data.leads') ?? [])
-                : [];
-            $leadEntry = [
-                'endpoint' => '/lead/get/',
-                'advertiser_id' => $advId,
-                'form_id' => $firstForm['page_id'],
-                'library_id' => $firstForm['library_id'],
-                'region' => $region,
-                'http_status' => $leadRes->status(),
-                'tiktok_code' => $leadRes->json('code'),
-                'tiktok_message' => $leadRes->json('message'),
-                'record_count' => count($leadRows),
-                'pagination' => (array) ($leadRes->json('data.page_info') ?? ['page' => 1, 'page_size' => 50]),
-            ];
-            $requests[] = $leadEntry;
-            $this->logLeadApiCall('/lead/get/', $leadEntry);
+            // Test /lead/get/ (with library_id fallback modes when library_id is present)
+            $leadProbe = $this->fetchLeadGetFirstPage(
+                '/lead/get/',
+                $connection->access_token,
+                (string) $advId,
+                !empty($firstForm['library_id']) ? (string) $firstForm['library_id'] : null,
+                (string) $firstForm['page_id'],
+                $region,
+                false,
+                50
+            );
+            foreach ($leadProbe['attempts'] as $attemptEntry) {
+                $requests[] = $attemptEntry;
+            }
         } else {
             $blockers[] = 'No Instant Forms were returned by /page/get/ or /page/library/get/ for Advertiser ' . $advId . '.';
         }
@@ -1216,6 +1232,108 @@ class TikTokLeadGenService
             ];
             return [];
         }
+    }
+
+    private function buildLeadGetQuery(
+        string $advertiserId,
+        ?string $libraryId,
+        string $pageId,
+        string $mode,
+        bool $isSandbox,
+        int $page,
+        int $pageSize
+    ): array {
+        $query = ['page_id' => $pageId];
+        if ($mode === 'both') {
+            $query['advertiser_id'] = $advertiserId;
+            if ($libraryId !== null && $libraryId !== '') {
+                $query['library_id'] = $libraryId;
+            }
+        } elseif ($mode === 'advertiser_only') {
+            $query['advertiser_id'] = $advertiserId;
+        } elseif ($mode === 'library_only' && $libraryId !== null && $libraryId !== '') {
+            $query['library_id'] = $libraryId;
+        }
+
+        if (!$isSandbox) {
+            $query['lead_source'] = 'INSTANT_FORM';
+            $query['page'] = $page;
+            $query['page_size'] = $pageSize;
+        }
+
+        return array_filter($query, fn ($v) => $v !== null && $v !== '');
+    }
+
+    private function fetchLeadGetFirstPage(
+        string $path,
+        #[\SensitiveParameter] string $accessToken,
+        string $advertiserId,
+        ?string $libraryId,
+        string $pageId,
+        ?string $region,
+        bool $isSandbox,
+        int $pageSize
+    ): array {
+        $modes = ($libraryId !== null && $libraryId !== '' && !$isSandbox)
+            ? ['both', 'advertiser_only', 'library_only']
+            : ['both'];
+
+        $attempts = [];
+        $fallbackSuccess = null;
+        $lastResult = null;
+
+        foreach ($modes as $mode) {
+            $query = $this->buildLeadGetQuery($advertiserId, $libraryId, $pageId, $mode, $isSandbox, 1, $pageSize);
+            $response = $this->leadHttpGet($path, $accessToken, $query, $region);
+            $isOk = $response->successful() && $response->json('code') === 0;
+            $leads = $isOk ? (array) ($response->json('data.list') ?? $response->json('data.leads') ?? []) : [];
+            $pageInfo = (array) ($response->json('data.page_info') ?? []);
+
+            $entry = [
+                'endpoint' => $path,
+                'advertiser_id' => $query['advertiser_id'] ?? null,
+                'form_id' => $pageId,
+                'library_id' => $query['library_id'] ?? null,
+                'query_mode' => $mode,
+                'region' => $region,
+                'http_status' => $response->status(),
+                'tiktok_code' => $response->json('code'),
+                'tiktok_message' => $response->json('message'),
+                'record_count' => count($leads),
+                'pagination' => $pageInfo ?: ['page' => 1, 'page_size' => $isSandbox ? null : $pageSize],
+            ];
+            $attempts[] = $entry;
+            $this->logLeadApiCall($path, $entry);
+
+            $result = [
+                'mode' => $mode,
+                'response' => $response,
+                'leads' => $leads,
+                'page_info' => $pageInfo,
+                'attempts' => $attempts,
+            ];
+            $lastResult = $result;
+
+            if ($response->status() === 429) {
+                return $result;
+            }
+
+            if ($isOk) {
+                if (!empty($leads)) {
+                    return $result;
+                }
+                if ($fallbackSuccess === null) {
+                    $fallbackSuccess = $result;
+                }
+            }
+        }
+
+        if ($fallbackSuccess !== null) {
+            $fallbackSuccess['attempts'] = $attempts;
+            return $fallbackSuccess;
+        }
+
+        return $lastResult;
     }
 
     private function resolveLeadRegionFromCountry(?string $country): ?string
