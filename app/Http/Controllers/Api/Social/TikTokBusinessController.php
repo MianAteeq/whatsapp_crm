@@ -462,7 +462,7 @@ class TikTokBusinessController extends Controller
     public function syncForms(Request $request, int $id, TikTokLeadGenService $leads)
     {
         $tenantId = $this->tenant($request);
-        $validated = $request->validate(['advertiser_id' => ['sometimes', 'string', 'max:191']]);
+        $validated = $request->validate(['advertiser_id' => ['sometimes', 'nullable', 'string', 'max:191']]);
 
         try {
             return response()->json($leads->syncForms($tenantId, $id, $validated['advertiser_id'] ?? null));
@@ -470,6 +470,36 @@ class TikTokBusinessController extends Controller
             $status = $e->getCode() >= 400 && $e->getCode() < 600 ? $e->getCode() : 422;
             return response()->json(['success' => false, 'message' => $e->getMessage()], $status);
         }
+    }
+
+    public function selectAdvertiserAccount(Request $request, int $id)
+    {
+        $tenantId = $this->tenant($request);
+        $conn = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'advertiser')
+            ->findOrFail($id);
+
+        $validated = $request->validate(['advertiser_id' => ['required', 'string', 'max:191']]);
+        $chosenId = trim($validated['advertiser_id']);
+        $allIds = array_values(array_map('strval', (array) ($conn->advertiser_ids ?? [])));
+
+        if (!in_array($chosenId, $allIds, true)) {
+            return response()->json(['success' => false, 'message' => 'Advertiser ID is not authorized on this connection.'], 422);
+        }
+
+        $reordered = array_values(array_unique(array_merge([$chosenId], $allIds)));
+        $advertisers = (array) ($conn->metadata['advertisers'] ?? []);
+        $matched = collect($advertisers)->first(fn ($a) => (string) ($a['advertiser_id'] ?? '') === $chosenId);
+        $chosenName = is_array($matched) && !empty($matched['advertiser_name'])
+            ? mb_substr((string) $matched['advertiser_name'], 0, 255)
+            : ('Advertiser ' . $chosenId);
+
+        $conn->update([
+            'name' => $chosenName,
+            'advertiser_ids' => $reordered,
+        ]);
+
+        return response()->json(['success' => true, 'connection' => $conn->fresh()]);
     }
 
     public function syncLeads(Request $request, int $formId, TikTokLeadGenService $leads)

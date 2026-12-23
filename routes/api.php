@@ -652,6 +652,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/tiktok-business/verify', [TikTokBusinessController::class, 'verify'])->middleware('throttle:10,1');
         Route::post('/tiktok-business/advertiser/connect', [TikTokBusinessController::class, 'startAdvertiser'])->middleware('throttle:10,1');
         Route::post('/tiktok-business/advertiser/confirm', [TikTokBusinessController::class, 'confirmAdvertiser'])->middleware('throttle:10,1');
+        Route::post('/tiktok-business/advertiser/{id}/select', [TikTokBusinessController::class, 'selectAdvertiserAccount'])->whereNumber('id');
         Route::post('/tiktok-business/messaging/connect', [TikTokBusinessController::class, 'startMessaging'])->middleware('throttle:10,1');
         Route::post('/tiktok-business/messaging/confirm', [TikTokBusinessController::class, 'confirmMessaging'])->middleware('throttle:10,1');
         Route::post('/tiktok-business/accounts/connect', [TikTokBusinessController::class, 'startAccounts'])->middleware('throttle:10,1');
