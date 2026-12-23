@@ -1453,6 +1453,7 @@ class TikTokLeadGenService
             }
 
             $status = strtoupper((string) ($task['status'] ?? ''));
+            $statusEndpointSupported = true;
             for ($attempt = 0; $attempt < 6; $attempt++) {
                 if (in_array($status, ['SUCCEED', 'SUCCESS'], true)) {
                     break;
@@ -1463,14 +1464,34 @@ class TikTokLeadGenService
                 if ($attempt > 0) {
                     sleep(1);
                 }
-                $statusData = $this->getLeadTaskStatus(
-                    $tenantId,
-                    (int) $form->tiktok_business_connection_id,
-                    (string) $form->advertiser_id,
-                    $taskId,
-                    $region
-                );
-                $status = strtoupper((string) ($statusData['status'] ?? ''));
+                if ($statusEndpointSupported) {
+                    try {
+                        $statusData = $this->getLeadTaskStatus(
+                            $tenantId,
+                            (int) $form->tiktok_business_connection_id,
+                            (string) $form->advertiser_id,
+                            $taskId,
+                            $region
+                        );
+                        $status = strtoupper((string) ($statusData['status'] ?? ''));
+                        continue;
+                    } catch (RuntimeException) {
+                        $statusEndpointSupported = false;
+                    }
+                }
+
+                // Some TikTok v1.3 environments return 405 on GET /page/lead/task/; poll download endpoint directly
+                try {
+                    $res = $this->downloadLeadTask($tenantId, $form->id, $taskId);
+                    $form->update(['last_synced_at' => now()]);
+                    return [
+                        'created' => (int) ($res['created'] ?? 0),
+                        'duplicates' => (int) ($res['duplicates'] ?? 0),
+                        'total' => (int) ($res['total'] ?? 0),
+                    ];
+                } catch (RuntimeException) {
+                    // Retry on next attempt if task is still generating
+                }
             }
 
             if (!in_array($status, ['SUCCEED', 'SUCCESS'], true)) {
