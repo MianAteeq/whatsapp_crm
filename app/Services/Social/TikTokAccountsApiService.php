@@ -613,6 +613,68 @@ class TikTokAccountsApiService
         return (array) ($response->json('data') ?? []);
     }
 
+    public function diagnoseAccountsToken(TikTokBusinessConnection $connection): array
+    {
+        $this->ensureValidToken($connection);
+        $appId = (string) config('services.tiktok_business.app_id');
+        $token = (string) $connection->access_token;
+        $last3 = strlen($token) >= 3 ? substr($token, -3) : $token;
+        $utcTime = now('UTC')->toIso8601String();
+
+        $tokenInfoRes = Http::asJson()->acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
+            ->post(self::BUSINESS_API . '/tt_user/token_info/get/', [
+                'app_id' => $appId,
+                'access_token' => $token,
+            ]);
+
+        $videoFields = json_encode(['item_id', 'caption', 'create_time']);
+        $videoRes = $this->request('get', '/business/video/list/', $token, [
+            'business_id' => $connection->account_id,
+            'max_count' => 5,
+            'fields' => $videoFields,
+        ]);
+
+        $profileFields = json_encode(['display_name', 'username', 'profile_image', 'followers_count']);
+        $profileRes = $this->request('get', '/business/get/', $token, [
+            'business_id' => $connection->account_id,
+            'fields' => $profileFields,
+        ]);
+
+        return [
+            'app_id' => $appId,
+            'connection_id' => $connection->id,
+            'business_id' => $connection->account_id,
+            'username' => $connection->username ? ('@' . ltrim($connection->username, '@')) : null,
+            'stored_granted_scopes' => $connection->granted_scopes,
+            'access_token_last_3' => $last3,
+            'utc_time' => $utcTime,
+            'token_info' => [
+                'endpoint' => '/open_api/v1.3/tt_user/token_info/get/',
+                'http_status' => $tokenInfoRes->status(),
+                'request_id' => $tokenInfoRes->json('request_id') ?: $tokenInfoRes->header('x-tt-logid'),
+                'body' => $tokenInfoRes->json(),
+            ],
+            'video_list' => [
+                'endpoint' => '/open_api/v1.3/business/video/list/',
+                'http_status' => $videoRes->status(),
+                'request_id' => $videoRes->json('request_id') ?: $videoRes->header('x-tt-logid'),
+                'body' => $videoRes->json(),
+                'masked_curl' => sprintf(
+                    "curl -G 'https://business-api.tiktok.com/open_api/v1.3/business/video/list/' --header 'Access-Token: ***%s' --data-urlencode 'business_id=%s' --data-urlencode 'max_count=5' --data-urlencode 'fields=%s'",
+                    $last3,
+                    $connection->account_id,
+                    $videoFields
+                ),
+            ],
+            'business_get' => [
+                'endpoint' => '/open_api/v1.3/business/get/',
+                'http_status' => $profileRes->status(),
+                'request_id' => $profileRes->json('request_id') ?: $profileRes->header('x-tt-logid'),
+                'body' => $profileRes->json(),
+            ],
+        ];
+    }
+
     public function defaultMediaHost(): string
     {
         $appUrl = (string) config('app.url', '');
