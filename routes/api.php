@@ -696,6 +696,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/tiktok-business/leads/{id}/tasks', [TikTokBusinessController::class, 'createLeadTask'])->whereNumber('id')->middleware('throttle:10,1');
         Route::get('/tiktok-business/leads/{id}/tasks/status', [TikTokBusinessController::class, 'leadTaskStatus'])->whereNumber('id');
         Route::post('/tiktok-business/leads/forms/{formId}/tasks/download', [TikTokBusinessController::class, 'downloadLeadTask'])->whereNumber('formId')->middleware('throttle:10,1');
+        Route::post('/tiktok-business/leads/forms/{formId}/import-csv', [TikTokBusinessController::class, 'importLeadCsv'])->whereNumber('formId')->middleware('throttle:10,1');
         Route::get('/tiktok-business/leads/dashboard', [TikTokBusinessController::class, 'leadsDashboard']);
         Route::get('/tiktok-business/leads/diagnose', [TikTokBusinessController::class, 'diagnoseLeads']);
         Route::post('/tiktok-business/leads/sync-all', [TikTokBusinessController::class, 'syncAllLeads'])->middleware('throttle:10,1');

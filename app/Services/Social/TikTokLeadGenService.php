@@ -649,35 +649,7 @@ class TikTokLeadGenService
             }
             $leads = (array) ($json['data']['list'] ?? $json['data']['leads'] ?? $json['list'] ?? []);
         } else {
-            // Parse CSV rows returned by TikTok /page/lead/task/download/
-            $lines = array_values(array_filter(preg_split("/\r\n|\n|\r/", trim($body))));
-            if (count($lines) > 1) {
-                $rawHeaders = str_getcsv(array_shift($lines));
-                $headers = array_map(fn ($h) => strtolower(str_replace([' ', '-'], '_', trim((string) $h))), $rawHeaders);
-                foreach ($lines as $line) {
-                    $row = str_getcsv($line);
-                    if (count($row) !== count($headers)) {
-                        continue;
-                    }
-                    $assoc = array_combine($headers, $row);
-                    $fieldData = [];
-                    foreach ($assoc as $k => $v) {
-                        $fieldData[] = ['field_name' => $k, 'field_value' => $v];
-                    }
-                    $leads[] = [
-                        'lead_id' => $assoc['lead_id'] ?? $assoc['id'] ?? sha1($line),
-                        'advertiser_id' => $assoc['advertiser_id'] ?? $form->advertiser_id,
-                        'page_id' => $assoc['page_id'] ?? $form->page_id,
-                        'campaign_id' => $assoc['campaign_id'] ?? null,
-                        'campaign_name' => $assoc['campaign_name'] ?? null,
-                        'ad_group_id' => $assoc['ad_group_id'] ?? $assoc['adgroup_id'] ?? null,
-                        'ad_id' => $assoc['ad_id'] ?? null,
-                        'ad_name' => $assoc['ad_name'] ?? null,
-                        'create_time' => $assoc['create_time'] ?? $assoc['created_time'] ?? null,
-                        'field_data' => $fieldData,
-                    ];
-                }
-            }
+            $leads = $this->parseCsvLeads($body, $form);
         }
 
         $created = 0;
@@ -690,6 +662,71 @@ class TikTokLeadGenService
                 $created++;
             }
         }
+
+        return ['created' => $created, 'duplicates' => $duplicates, 'total' => count($leads)];
+    }
+
+    public function importLeadCsv(int $tenantId, int $formId, string $csvBody): array
+    {
+        $form = TikTokLeadForm::where('tenant_id', $tenantId)->findOrFail($formId);
+        $leads = $this->parseCsvLeads($csvBody, $form);
+
+        $created = 0;
+        $duplicates = 0;
+        foreach ($leads as $lead) {
+            $result = $this->ingestLead($tenantId, $form, (array) $lead, false);
+            if ($result['duplicate']) {
+                $duplicates++;
+            } else {
+                $created++;
+            }
+        }
+
+        $form->update(['last_synced_at' => now()]);
+
+        return ['created' => $created, 'duplicates' => $duplicates, 'total' => count($leads)];
+    }
+
+    private function parseCsvLeads(string $body, TikTokLeadForm $form): array
+    {
+        $body = preg_replace('/^\xEF\xBB\xBF/', '', $body) ?? $body;
+        $lines = array_values(array_filter(preg_split("/\r\n|\n|\r/", trim($body))));
+        if (count($lines) <= 1) {
+            return [];
+        }
+
+        $rawHeaders = str_getcsv(array_shift($lines));
+        $headers = array_map(fn ($h) => strtolower(str_replace([' ', '-'], '_', trim((string) $h))), $rawHeaders);
+        $leads = [];
+
+        foreach ($lines as $line) {
+            $row = str_getcsv($line);
+            if (count($row) !== count($headers)) {
+                continue;
+            }
+            $assoc = array_combine($headers, $row);
+            if (!is_array($assoc)) {
+                continue;
+            }
+            $fieldData = [];
+            foreach ($assoc as $k => $v) {
+                $fieldData[] = ['field_name' => $k, 'field_value' => $v];
+            }
+            $leads[] = [
+                'lead_id' => $assoc['lead_id'] ?? $assoc['id'] ?? sha1($line),
+                'advertiser_id' => $assoc['advertiser_id'] ?? $assoc['حساب_إعلانات'] ?? $form->advertiser_id,
+                'page_id' => $assoc['page_id'] ?? $assoc['form_id'] ?? $form->page_id,
+                'campaign_id' => $assoc['campaign_id'] ?? null,
+                'campaign_name' => $assoc['campaign_name'] ?? null,
+                'ad_group_id' => $assoc['ad_group_id'] ?? $assoc['adgroup_id'] ?? null,
+                'ad_id' => $assoc['ad_id'] ?? null,
+                'ad_name' => $assoc['ad_name'] ?? null,
+                'create_time' => $assoc['create_time'] ?? $assoc['created_time'] ?? null,
+                'field_data' => $fieldData,
+            ];
+        }
+
+        return $leads;
 
         return ['created' => $created, 'duplicates' => $duplicates, 'total' => count($leads)];
     }
@@ -992,6 +1029,20 @@ class TikTokLeadGenService
             'country', 'state', 'province', 'city',
             'postal_code', 'zip_code', 'zip',
         ];
+        $localizedMap = [
+            'الاسم' => 'full_name',
+            'الاسم_الكامل' => 'full_name',
+            'اسم_العميل' => 'full_name',
+            'رقم_الهاتف' => 'phone_number',
+            'رقم_الجوال' => 'phone_number',
+            'الجوال' => 'phone_number',
+            'الهاتف' => 'phone_number',
+            'البريد_الإلكتروني' => 'email',
+            'البريد_الالكتروني' => 'email',
+            'الايميل' => 'email',
+            'المدينة' => 'city',
+            'الدولة' => 'country',
+        ];
         $standard = [];
         $custom = [];
 
@@ -1000,13 +1051,14 @@ class TikTokLeadGenService
                 continue;
             }
             $rawKey = trim((string) ($item['field_name'] ?? $item['name'] ?? ''));
-            $key = strtolower($rawKey);
+            $key = strtolower(str_replace(' ', '_', $rawKey));
+            $mappedKey = $localizedMap[$rawKey] ?? $localizedMap[$key] ?? $key;
             $val = $item['field_value'] ?? ($item['values'][0] ?? null);
             if ($key === '' || $val === null || $val === '') {
                 continue;
             }
-            if (in_array($key, $standardKeys, true)) {
-                $standard[$key] = (string) $val;
+            if (in_array($mappedKey, $standardKeys, true)) {
+                $standard[$mappedKey] = (string) $val;
             } else {
                 $custom[$rawKey] = (string) $val;
             }

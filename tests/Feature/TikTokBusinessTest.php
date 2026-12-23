@@ -1405,6 +1405,46 @@ class TikTokBusinessTest extends TestCase
         $this->assertSame('Skin Campaign', $lead->campaign_name);
     }
 
+    public function test_import_lead_csv_parses_arabic_tiktok_ads_manager_headers(): void
+    {
+        $user = $this->user();
+
+        $advConn = TikTokBusinessConnection::create([
+            'tenant_id' => $user->tenant_id,
+            'connection_type' => 'advertiser',
+            'account_id' => '7404096356295557121',
+            'name' => 'drhealthclinic',
+            'access_token' => 'adv-token-csv',
+            'advertiser_ids' => ['7404096356295557121'],
+            'granted_scopes' => ['18000000'],
+            'status' => 'connected',
+        ]);
+
+        $form = TikTokLeadForm::create([
+            'tenant_id' => $user->tenant_id,
+            'tiktok_business_connection_id' => $advConn->id,
+            'advertiser_id' => '7404096356295557121',
+            'page_id' => '7721401565902340372',
+            'name' => 'قسم البشرة',
+            'status' => 'active',
+        ]);
+
+        $csv = "\xEF\xBB\xBF"
+            . "lead_id,created_time,ad_id,ad_name,adgroup_id,adgroup_name,campaign_id,campaign_name,form_id,form_name,حساب إعلانات,الاسم,رقم الهاتف,اختر الخدمة المطلوبة\n"
+            . "7722527870446256390,2026-12-23 18:53:47(UTC+03:00),1885107662229633,Ad name,1885107634785441,خدمات قسم البشرة,1883833455553586,النسخة 1 من Leads. 5 Nov,7721401565902340372,قسم البشرة,7404096356295557121,Khaled,+966 56 909 9717,جهاز المورفيوس\n";
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson(self::API . '/leads/forms/' . $form->id . '/import-csv', ['csv' => $csv])
+            ->assertOk()
+            ->assertJsonPath('created', 1)
+            ->assertJsonPath('total', 1);
+
+        $lead = TikTokLeadSubmission::where('lead_id', '7722527870446256390')->sole();
+        $this->assertSame('Khaled', $lead->full_name);
+        $this->assertSame('+966 56 909 9717', $lead->phone);
+        $this->assertSame('7404096356295557121', $lead->platform_account_id);
+    }
+
     private function user(): User
     {
         $tenant = DB::table('tenants')->insertGetId(['name' => 'Test Tenant']);

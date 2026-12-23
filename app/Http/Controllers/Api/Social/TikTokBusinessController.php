@@ -989,6 +989,27 @@ class TikTokBusinessController extends Controller
         }
     }
 
+    public function importLeadCsv(Request $request, int $formId, TikTokLeadGenService $leadGen)
+    {
+        $validated = $request->validate([
+            'file' => ['nullable', 'file', 'max:10240'],
+            'csv' => ['nullable', 'string'],
+        ]);
+
+        $csvContent = null;
+        if ($request->hasFile('file')) {
+            $csvContent = (string) file_get_contents($request->file('file')->getRealPath());
+        } elseif (!empty($validated['csv'])) {
+            $csvContent = (string) $validated['csv'];
+        }
+
+        if (!$csvContent || trim($csvContent) === '') {
+            return response()->json(['success' => false, 'message' => 'CSV file or content is required.'], 422);
+        }
+
+        return response()->json(['success' => true] + $leadGen->importLeadCsv($this->tenant($request), $formId, $csvContent));
+    }
+
     public function addLeadForm(Request $request, int $id, TikTokLeadGenService $leadGen)
     {
         $validated = $request->validate([
