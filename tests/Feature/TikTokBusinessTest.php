@@ -1338,6 +1338,73 @@ class TikTokBusinessTest extends TestCase
         $this->assertSame(1, TikTokLeadSubmission::where('lead_id', 'sa-lead-101')->count());
     }
 
+    public function test_sync_leads_falls_back_to_async_lead_task_when_lead_get_returns_empty(): void
+    {
+        $user = $this->user();
+
+        $advConn = TikTokBusinessConnection::create([
+            'tenant_id' => $user->tenant_id,
+            'connection_type' => 'advertiser',
+            'account_id' => '7404096356295557121',
+            'name' => 'drhealthclinic',
+            'access_token' => 'adv-token-task-fallback',
+            'advertiser_ids' => ['7404096356295557121'],
+            'granted_scopes' => ['18000000', '12000000', '6'],
+            'status' => 'connected',
+        ]);
+
+        $form = TikTokLeadForm::create([
+            'tenant_id' => $user->tenant_id,
+            'tiktok_business_connection_id' => $advConn->id,
+            'advertiser_id' => '7404096356295557121',
+            'page_id' => 'form-skin-2',
+            'name' => 'قسم البشرة',
+            'status' => 'active',
+        ]);
+
+        config(['services.tiktok_business.sandbox' => false]);
+
+        $csv = "lead_id,Full Name,Phone Number,Campaign Name\n"
+            . "task-lead-555,محمد,+966500000555,Skin Campaign\n";
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/advertiser/info/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => [['advertiser_id' => '7404096356295557121', 'role' => 'ADMIN', 'country' => 'SA']]],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/lead/get/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => []],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/page/lead/task/download/*' => Http::response($csv, 200, [
+                'Content-Type' => 'text/csv',
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/page/lead/task/*' => function (\Illuminate\Http\Client\Request $request) {
+                if ($request->method() === 'POST') {
+                    return Http::response([
+                        'code' => 0,
+                        'data' => ['task_id' => 'task-999', 'status' => 'QUEUED'],
+                    ]);
+                }
+                return Http::response([
+                    'code' => 0,
+                    'data' => ['task_id' => 'task-999', 'status' => 'SUCCEED'],
+                ]);
+            },
+        ]);
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson(self::API . '/leads/forms/' . $form->id . '/sync')
+            ->assertOk()
+            ->assertJsonPath('created', 1)
+            ->assertJsonPath('total', 1);
+
+        $lead = TikTokLeadSubmission::where('lead_id', 'task-lead-555')->sole();
+        $this->assertSame('محمد', $lead->full_name);
+        $this->assertSame('+966500000555', $lead->phone);
+        $this->assertSame('Skin Campaign', $lead->campaign_name);
+    }
+
     private function user(): User
     {
         $tenant = DB::table('tenants')->insertGetId(['name' => 'Test Tenant']);

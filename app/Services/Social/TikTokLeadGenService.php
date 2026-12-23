@@ -349,7 +349,20 @@ class TikTokLeadGenService
                 }
 
                 if (!$response->successful() || $response->json('code') !== 0) {
+                    if ($page === 1 && !$isSandbox) {
+                        $taskFallback = $this->syncLeadsViaTask($tenantId, $form, $region);
+                        if ($taskFallback !== null) {
+                            return $taskFallback;
+                        }
+                    }
                     throw new RuntimeException($response->json('message') ?: 'Failed to retrieve TikTok leads.', $response->status() ?: 422);
+                }
+
+                if ($page === 1 && !$isSandbox && empty($leads)) {
+                    $taskFallback = $this->syncLeadsViaTask($tenantId, $form, $region);
+                    if ($taskFallback !== null && ($taskFallback['total'] ?? 0) > 0) {
+                        return $taskFallback;
+                    }
                 }
 
                 $totalFetched += count($leads);
@@ -547,15 +560,38 @@ class TikTokLeadGenService
     public function createLeadTask(int $tenantId, int $connectionId, string $advertiserId, string $pageId, array $filters = []): array
     {
         $connection = $this->resolveAdvertiserConnection($tenantId, $connectionId);
+        $region = $filters['region'] ?? null;
+        $headers = ['Access-Token' => $connection->access_token];
+        if ($region) {
+            $headers['x-lead-region'] = $region;
+        }
+
+        $payload = array_filter([
+            'advertiser_id' => $advertiserId,
+            'page_id' => $pageId,
+            'start_time' => $filters['start_time'] ?? null,
+            'end_time' => $filters['end_time'] ?? null,
+        ], fn ($v) => $v !== null && $v !== '');
 
         $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
-            ->withHeaders(['Access-Token' => $connection->access_token])
-            ->post(self::BUSINESS_API . '/page/lead/task/create/', array_filter([
-                'advertiser_id' => $advertiserId,
-                'page_id' => $pageId,
-                'start_time' => $filters['start_time'] ?? null,
-                'end_time' => $filters['end_time'] ?? null,
-            ], fn ($v) => $v !== null && $v !== ''));
+            ->withHeaders($headers)
+            ->post(self::BUSINESS_API . '/page/lead/task/', $payload);
+
+        if ($response->status() === 404) {
+            $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
+                ->withHeaders($headers)
+                ->post(self::BUSINESS_API . '/page/lead/task/create/', $payload);
+        }
+
+        $this->logLeadApiCall('/page/lead/task/', [
+            'advertiser_id' => $advertiserId,
+            'form_id' => $pageId,
+            'region' => $region,
+            'http_status' => $response->status(),
+            'tiktok_code' => $response->json('code'),
+            'tiktok_message' => $response->json('message'),
+            'record_count' => $response->json('data.task_id') ? 1 : 0,
+        ]);
 
         if (!$response->successful() || $response->json('code') !== 0) {
             throw new RuntimeException($response->json('message') ?: 'Failed to create TikTok lead download task.', $response->status() ?: 422);
@@ -564,16 +600,18 @@ class TikTokLeadGenService
         return (array) ($response->json('data') ?? []);
     }
 
-    public function getLeadTaskStatus(int $tenantId, int $connectionId, string $advertiserId, string $taskId): array
+    public function getLeadTaskStatus(int $tenantId, int $connectionId, string $advertiserId, string $taskId, ?string $region = null): array
     {
         $connection = $this->resolveAdvertiserConnection($tenantId, $connectionId);
+        $query = [
+            'advertiser_id' => $advertiserId,
+            'task_id' => $taskId,
+        ];
 
-        $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
-            ->withHeaders(['Access-Token' => $connection->access_token])
-            ->get(self::BUSINESS_API . '/page/lead/task/get/', [
-                'advertiser_id' => $advertiserId,
-                'task_id' => $taskId,
-            ]);
+        $response = $this->leadHttpGet('/page/lead/task/', $connection->access_token, $query, $region);
+        if ($response->status() === 404) {
+            $response = $this->leadHttpGet('/page/lead/task/get/', $connection->access_token, $query, $region);
+        }
 
         if (!$response->successful() || $response->json('code') !== 0) {
             throw new RuntimeException($response->json('message') ?: 'Failed to check lead download task status.', $response->status() ?: 422);
@@ -586,9 +624,13 @@ class TikTokLeadGenService
     {
         $form = TikTokLeadForm::where('tenant_id', $tenantId)->findOrFail($formId);
         $connection = $this->resolveAdvertiserConnection($tenantId, $form->tiktok_business_connection_id);
+        $headers = ['Access-Token' => $connection->access_token];
+        if ($form->region) {
+            $headers['x-lead-region'] = $form->region;
+        }
 
         $response = Http::withOptions(['allow_redirects' => false])->timeout(30)
-            ->withHeaders(['Access-Token' => $connection->access_token])
+            ->withHeaders($headers)
             ->get(self::BUSINESS_API . '/page/lead/task/download/', [
                 'advertiser_id' => $form->advertiser_id,
                 'task_id' => $taskId,
@@ -599,7 +641,8 @@ class TikTokLeadGenService
         }
 
         $leads = [];
-        $json = json_decode($response->body(), true);
+        $body = preg_replace('/^\xEF\xBB\xBF/', '', $response->body()) ?? $response->body();
+        $json = json_decode($body, true);
         if (is_array($json)) {
             if (isset($json['code']) && $json['code'] !== 0) {
                 throw new RuntimeException($json['message'] ?: 'TikTok rejected lead task download.', 422);
@@ -607,9 +650,10 @@ class TikTokLeadGenService
             $leads = (array) ($json['data']['list'] ?? $json['data']['leads'] ?? $json['list'] ?? []);
         } else {
             // Parse CSV rows returned by TikTok /page/lead/task/download/
-            $lines = array_values(array_filter(preg_split("/\r\n|\n|\r/", trim($response->body()))));
+            $lines = array_values(array_filter(preg_split("/\r\n|\n|\r/", trim($body))));
             if (count($lines) > 1) {
-                $headers = str_getcsv(array_shift($lines));
+                $rawHeaders = str_getcsv(array_shift($lines));
+                $headers = array_map(fn ($h) => strtolower(str_replace([' ', '-'], '_', trim((string) $h))), $rawHeaders);
                 foreach ($lines as $line) {
                     $row = str_getcsv($line);
                     if (count($row) !== count($headers)) {
@@ -625,8 +669,11 @@ class TikTokLeadGenService
                         'advertiser_id' => $assoc['advertiser_id'] ?? $form->advertiser_id,
                         'page_id' => $assoc['page_id'] ?? $form->page_id,
                         'campaign_id' => $assoc['campaign_id'] ?? null,
+                        'campaign_name' => $assoc['campaign_name'] ?? null,
+                        'ad_group_id' => $assoc['ad_group_id'] ?? $assoc['adgroup_id'] ?? null,
                         'ad_id' => $assoc['ad_id'] ?? null,
-                        'create_time' => $assoc['create_time'] ?? null,
+                        'ad_name' => $assoc['ad_name'] ?? null,
+                        'create_time' => $assoc['create_time'] ?? $assoc['created_time'] ?? null,
                         'field_data' => $fieldData,
                     ];
                 }
@@ -1336,6 +1383,59 @@ class TikTokLeadGenService
         }
 
         return $lastResult;
+    }
+
+    private function syncLeadsViaTask(int $tenantId, TikTokLeadForm $form, ?string $region): ?array
+    {
+        try {
+            $task = $this->createLeadTask(
+                $tenantId,
+                (int) $form->tiktok_business_connection_id,
+                (string) $form->advertiser_id,
+                (string) $form->page_id,
+                ['region' => $region]
+            );
+            $taskId = (string) ($task['task_id'] ?? $task['id'] ?? '');
+            if ($taskId === '') {
+                return null;
+            }
+
+            $status = strtoupper((string) ($task['status'] ?? ''));
+            for ($attempt = 0; $attempt < 6; $attempt++) {
+                if (in_array($status, ['SUCCEED', 'SUCCESS'], true)) {
+                    break;
+                }
+                if (in_array($status, ['FAILED', 'FAIL', 'ERROR'], true)) {
+                    return null;
+                }
+                if ($attempt > 0) {
+                    sleep(1);
+                }
+                $statusData = $this->getLeadTaskStatus(
+                    $tenantId,
+                    (int) $form->tiktok_business_connection_id,
+                    (string) $form->advertiser_id,
+                    $taskId,
+                    $region
+                );
+                $status = strtoupper((string) ($statusData['status'] ?? ''));
+            }
+
+            if (!in_array($status, ['SUCCEED', 'SUCCESS'], true)) {
+                return null;
+            }
+
+            $res = $this->downloadLeadTask($tenantId, $form->id, $taskId);
+            $form->update(['last_synced_at' => now()]);
+
+            return [
+                'created' => (int) ($res['created'] ?? 0),
+                'duplicates' => (int) ($res['duplicates'] ?? 0),
+                'total' => (int) ($res['total'] ?? 0),
+            ];
+        } catch (RuntimeException) {
+            return null;
+        }
     }
 
     private function resolveLeadRegionFromCountry(?string $country): ?string
