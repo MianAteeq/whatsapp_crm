@@ -63,6 +63,7 @@ class TikTokBusinessTest extends TestCase
             '2026_12_15_000003_add_metadata_to_social_post_targets.php',
             '2026_12_21_000001_create_tiktok_business_url_properties_table.php',
             '2026_12_23_000001_enhance_tiktok_lead_management_tables.php',
+            '2026_12_23_000002_add_library_and_region_to_tiktok_lead_forms.php',
         ] as $migration) {
             (require database_path('migrations/' . $migration))->up();
         }
@@ -1167,6 +1168,104 @@ class TikTokBusinessTest extends TestCase
             ->assertOk()
             ->assertJsonPath('synced', 0)
             ->assertJsonPath('status', 'zero_available_data');
+    }
+
+    public function test_lead_pipeline_diagnostics_discovers_library_forms_region_header_and_logs_safely(): void
+    {
+        $user = $this->user();
+        $secretToken = 'secret-adv-token-xyz';
+
+        $advConn = TikTokBusinessConnection::create([
+            'tenant_id' => $user->tenant_id,
+            'connection_type' => 'advertiser',
+            'account_id' => 'adv-eu-1',
+            'name' => 'EU Advertiser',
+            'access_token' => $secretToken,
+            'advertiser_ids' => ['adv-eu-1'],
+            'granted_scopes' => ['18000000', '12000000', '6'],
+            'status' => 'connected',
+        ]);
+
+        config(['services.tiktok_business.sandbox' => false]);
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/oauth2/advertiser/get/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => [['advertiser_id' => 'adv-eu-1', 'advertiser_name' => 'EU Advertiser']]],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/advertiser/info/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => [['advertiser_id' => 'adv-eu-1', 'role' => 'ADMIN', 'country' => 'DE']]],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/page/library/get/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => [['library_id' => 'lib-900', 'name' => 'BC Lead Library']]],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/page/get/*' => function (\Illuminate\Http\Client\Request $request) {
+                if (($request->data()['library_id'] ?? null) === 'lib-900') {
+                    return Http::response([
+                        'code' => 0,
+                        'data' => ['list' => [['page_id' => 'form-eu-1', 'title' => 'EU Instant Form']]],
+                    ]);
+                }
+                return Http::response(['code' => 0, 'data' => ['list' => []]]);
+            },
+            'business-api.tiktok.com/open_api/v1.3/lead/field/get/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => [['field_name' => 'email']]],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/lead/get/*' => Http::response([
+                'code' => 0,
+                'data' => [
+                    'list' => [[
+                        'lead_id' => 'eu-lead-1',
+                        'field_data' => [
+                            ['field_name' => 'full_name', 'field_value' => 'Lukas Weber'],
+                            ['field_name' => 'email', 'field_value' => 'lukas@example.de'],
+                        ],
+                    ]],
+                    'page_info' => ['page' => 1, 'page_size' => 100, 'total_page' => 1, 'total_number' => 1],
+                ],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/page/lead/task/*' => Http::response([
+                'code' => 0,
+                'data' => ['list' => []],
+            ]),
+        ]);
+
+        \Illuminate\Support\Facades\Log::spy();
+
+        $diag = $this->actingAs($user, 'sanctum')
+            ->getJson(self::API . '/leads/diagnose?connection_id=' . $advConn->id)
+            ->assertOk()
+            ->assertJsonPath('diagnostics.ok', true)
+            ->assertJsonPath('diagnostics.role', 'ADMIN')
+            ->assertJsonPath('diagnostics.region', 'EU')
+            ->assertJsonPath('diagnostics.discovered_forms.0.library_id', 'lib-900');
+
+        // Verify Sync Forms discovers the library form, stores library_id + region, and syncs the real EU lead
+        $this->actingAs($user, 'sanctum')
+            ->postJson(self::API . '/leads/' . $advConn->id . '/forms/sync')
+            ->assertOk()
+            ->assertJsonPath('synced', 1)
+            ->assertJsonPath('leads_synced', 1);
+
+        $form = TikTokLeadForm::where('page_id', 'form-eu-1')->sole();
+        $this->assertSame('lib-900', $form->library_id);
+        $this->assertSame('EU', $form->region);
+        $this->assertSame(1, TikTokLeadSubmission::where('lead_id', 'eu-lead-1')->count());
+
+        Http::assertSent(fn ($req) => str_contains($req->url(), '/lead/get/') && $req->header('x-lead-region') === ['EU']);
+
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')
+            ->atLeast()
+            ->once()
+            ->withArgs(function (string $msg, array $ctx) use ($secretToken): bool {
+                $serialized = (string) json_encode($ctx);
+                return $msg === '[TikTokLeadGen] API request'
+                    && !str_contains($serialized, $secretToken)
+                    && !str_contains($serialized, 'lukas@example.de');
+            });
     }
 
     private function user(): User

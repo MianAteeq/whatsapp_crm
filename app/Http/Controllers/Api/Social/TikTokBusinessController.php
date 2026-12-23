@@ -1100,6 +1100,15 @@ class TikTokBusinessController extends Controller
         }
     }
 
+    public function diagnoseLeads(Request $request, TikTokLeadGenService $leads)
+    {
+        $connId = $request->filled('connection_id') ? (int) $request->query('connection_id') : null;
+        return response()->json([
+            'success' => true,
+            'diagnostics' => $leads->diagnoseLeadPipeline($this->tenant($request), $connId),
+        ]);
+    }
+
     public function updateLeadSubmission(Request $request, int $id)
     {
         $tenantId = $this->tenant($request);

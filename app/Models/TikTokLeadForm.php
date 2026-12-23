@@ -14,6 +14,8 @@ class TikTokLeadForm extends Model
         'tenant_id',
         'tiktok_business_connection_id',
         'advertiser_id',
+        'library_id',
+        'region',
         'page_id',
         'name',
         'status',

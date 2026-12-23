@@ -11,6 +11,7 @@ use App\Models\TikTokLeadSubmission;
 use App\Models\TikTokLeadSyncLog;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use RuntimeException;
 
@@ -51,61 +52,95 @@ class TikTokLeadGenService
         $leadsSynced = 0;
         $lastRequestId = null;
         foreach ($advertisers as $advId) {
-            $page = 1;
-            $hasMore = false;
+            $advInfo = $this->fetchAdvertiserInfo($connection->access_token, (string) $advId);
+            $region = $this->resolveLeadRegionFromCountry($advInfo['country'] ?? null);
+
+            $libraries = $this->fetchPageLibraries($connection->access_token, (string) $advId, $region);
+            $targets = [['library_id' => null]];
+            foreach ($libraries as $lib) {
+                $libId = (string) ($lib['library_id'] ?? $lib['id'] ?? '');
+                if ($libId !== '') {
+                    $targets[] = ['library_id' => $libId];
+                }
+            }
+
             $advForms = [];
             $pageGetFailed = false;
             $pageGetError = null;
 
-            do {
-                $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(12)
-                    ->withHeaders(['Access-Token' => $connection->access_token])
-                    ->get(self::BUSINESS_API . '/page/get/', [
+            foreach ($targets as $target) {
+                $libId = $target['library_id'];
+                $page = 1;
+                $hasMore = false;
+
+                do {
+                    $query = array_filter([
                         'advertiser_id' => $advId,
+                        'library_id' => $libId,
                         'page' => $page,
                         'page_size' => 50,
+                    ], fn ($v) => $v !== null && $v !== '');
+
+                    $response = $this->leadHttpGet('/page/get/', $connection->access_token, $query, $region);
+                    $lastRequestId = $response->json('request_id') ?: $response->header('x-tt-logid') ?: $lastRequestId;
+
+                    $list = $response->successful() && $response->json('code') === 0
+                        ? (array) ($response->json('data.list') ?? [])
+                        : [];
+                    $pageInfo = (array) ($response->json('data.page_info') ?? []);
+
+                    $this->logLeadApiCall('/page/get/', [
+                        'advertiser_id' => (string) $advId,
+                        'library_id' => $libId,
+                        'region' => $region,
+                        'http_status' => $response->status(),
+                        'tiktok_code' => $response->json('code'),
+                        'tiktok_message' => $response->json('message'),
+                        'record_count' => count($list),
+                        'pagination' => $pageInfo ?: ['page' => $page, 'page_size' => 50],
                     ]);
 
-                $lastRequestId = $response->json('request_id') ?: $response->header('x-tt-logid') ?: $lastRequestId;
-
-                if ($response->successful() && $response->json('code') === 0) {
-                    $list = (array) ($response->json('data.list') ?? []);
-                    foreach ($list as $form) {
-                        $pageId = (string) ($form['page_id'] ?? $form['id'] ?? '');
-                        if ($pageId === '') {
-                            continue;
+                    if ($response->successful() && $response->json('code') === 0) {
+                        foreach ($list as $form) {
+                            $pageId = (string) ($form['page_id'] ?? $form['id'] ?? '');
+                            if ($pageId === '') {
+                                continue;
+                            }
+                            $formModel = TikTokLeadForm::updateOrCreate(
+                                ['tenant_id' => $tenantId, 'advertiser_id' => (string) $advId, 'page_id' => $pageId],
+                                [
+                                    'tiktok_business_connection_id' => $connection->id,
+                                    'library_id' => $libId ?: ($form['library_id'] ?? null),
+                                    'region' => $region,
+                                    'name' => (string) ($form['title'] ?? $form['name'] ?? ('Form ' . $pageId)),
+                                    'status' => strtolower((string) ($form['status'] ?? 'active')),
+                                    'fields' => $form['elements'] ?? $form['fields'] ?? null,
+                                    'last_synced_at' => now(),
+                                ]
+                            );
+                            $advForms[$formModel->id] = $formModel;
+                            $synced++;
                         }
-                        $formModel = TikTokLeadForm::updateOrCreate(
-                            ['tenant_id' => $tenantId, 'advertiser_id' => (string) $advId, 'page_id' => $pageId],
-                            [
-                                'tiktok_business_connection_id' => $connection->id,
-                                'name' => (string) ($form['title'] ?? $form['name'] ?? ('Form ' . $pageId)),
-                                'status' => strtolower((string) ($form['status'] ?? 'active')),
-                                'fields' => $form['elements'] ?? $form['fields'] ?? null,
-                                'last_synced_at' => now(),
-                            ]
-                        );
-                        $advForms[] = $formModel;
-                        $synced++;
+
+                        $totalPage = (int) ($pageInfo['total_page'] ?? 0);
+                        $hasMore = ($totalPage > 0 && $page < $totalPage) || (bool) ($response->json('data.has_more') ?? false);
+                        $page++;
+                    } else {
+                        if ($libId === null) {
+                            $pageGetFailed = true;
+                            $pageGetError = [
+                                'http_status' => $response->status(),
+                                'code' => $response->json('code'),
+                                'message' => (string) ($response->json('message') ?: 'TikTok denied /page/get/'),
+                                'request_id' => $lastRequestId,
+                            ];
+                        }
+                        break;
                     }
+                } while ($hasMore && $page <= 10);
+            }
 
-                    $pageInfo = (array) ($response->json('data.page_info') ?? []);
-                    $totalPage = (int) ($pageInfo['total_page'] ?? 0);
-                    $hasMore = ($totalPage > 0 && $page < $totalPage) || (bool) ($response->json('data.has_more') ?? false);
-                    $page++;
-                } else {
-                    $pageGetFailed = true;
-                    $pageGetError = [
-                        'http_status' => $response->status(),
-                        'code' => $response->json('code'),
-                        'message' => (string) ($response->json('message') ?: 'TikTok denied /page/get/'),
-                        'request_id' => $lastRequestId,
-                    ];
-                    break;
-                }
-            } while ($hasMore && $page <= 10);
-
-            if (!$pageGetFailed) {
+            if (!empty($advForms) || !$pageGetFailed) {
                 foreach ($advForms as $formModel) {
                     try {
                         $leadRes = $this->syncLeads($tenantId, $formModel->id, 'manual');
@@ -220,9 +255,15 @@ class TikTokLeadGenService
 
         $startedAt = now();
         $isSandbox = (bool) config('services.tiktok_business.sandbox');
-        $endpoint = $isSandbox
-            ? self::BUSINESS_API . '/page/lead/mock/get/'
-            : self::BUSINESS_API . '/lead/get/';
+        $path = $isSandbox ? '/page/lead/mock/get/' : '/lead/get/';
+        $region = $form->region;
+        if (!$region && !$isSandbox) {
+            $advInfo = $this->fetchAdvertiserInfo($connection->access_token, $form->advertiser_id);
+            $region = $this->resolveLeadRegionFromCountry($advInfo['country'] ?? null);
+            if ($region) {
+                $form->update(['region' => $region]);
+            }
+        }
 
         $page = 1;
         $maxPages = $isSandbox ? 1 : 25;
@@ -232,20 +273,34 @@ class TikTokLeadGenService
 
         try {
             do {
-                $query = [
+                $query = array_filter([
                     'advertiser_id' => $form->advertiser_id,
+                    'library_id' => $form->library_id,
                     'page_id' => $form->page_id,
-                ];
+                ], fn ($v) => $v !== null && $v !== '');
                 if (!$isSandbox) {
                     $query['lead_source'] = 'INSTANT_FORM';
                     $query['page'] = $page;
                     $query['page_size'] = 100;
                 }
 
-                $response = Http::acceptJson()->withOptions(['allow_redirects' => false])->timeout(15)
-                    ->retry(2, 300, fn ($e) => $e instanceof \Illuminate\Http\Client\ConnectionException, throw: false)
-                    ->withHeaders(['Access-Token' => $connection->access_token])
-                    ->get($endpoint, $query);
+                $response = $this->leadHttpGet($path, $connection->access_token, $query, $region);
+                $leads = $response->successful() && $response->json('code') === 0
+                    ? (array) ($response->json('data.list') ?? $response->json('data.leads') ?? [])
+                    : [];
+                $pageInfo = (array) ($response->json('data.page_info') ?? []);
+
+                $this->logLeadApiCall($path, [
+                    'advertiser_id' => $form->advertiser_id,
+                    'form_id' => $form->page_id,
+                    'library_id' => $form->library_id,
+                    'region' => $region,
+                    'http_status' => $response->status(),
+                    'tiktok_code' => $response->json('code'),
+                    'tiktok_message' => $response->json('message'),
+                    'record_count' => count($leads),
+                    'pagination' => $pageInfo ?: ['page' => $page, 'page_size' => $isSandbox ? null : 100],
+                ]);
 
                 if ($response->status() === 429) {
                     throw new RuntimeException('TikTok Lead API rate limit reached. Retry shortly.', 429);
@@ -255,7 +310,6 @@ class TikTokLeadGenService
                     throw new RuntimeException($response->json('message') ?: 'Failed to retrieve TikTok leads.', $response->status() ?: 422);
                 }
 
-                $leads = (array) ($response->json('data.list') ?? $response->json('data.leads') ?? []);
                 $totalFetched += count($leads);
 
                 foreach ($leads as $lead) {
@@ -267,12 +321,10 @@ class TikTokLeadGenService
                     }
                 }
 
-                $pageInfo = (array) ($response->json('data.page_info') ?? []);
-                $totalPage = (int) ($pageInfo['total_page'] ?? 0);
                 $hasMore = !$isSandbox && (
-                    ($totalPage > 0 && $page < $totalPage)
+                    ((int) ($pageInfo['total_page'] ?? 0) > 0 && $page < (int) $pageInfo['total_page'])
                     || (bool) ($response->json('data.has_more') ?? false)
-                    || ($totalPage === 0 && count($leads) === 100)
+                    || ((int) ($pageInfo['total_page'] ?? 0) === 0 && count($leads) === 100)
                 );
                 $page++;
             } while ($hasMore && $page <= $maxPages);
@@ -880,5 +932,321 @@ class TikTokLeadGenService
             return '';
         }
         return preg_replace('/[^0-9+]/', '', trim($phone)) ?? '';
+    }
+
+    public function diagnoseLeadPipeline(int $tenantId, ?int $connectionId = null): array
+    {
+        $connection = TikTokBusinessConnection::where('tenant_id', $tenantId)
+            ->where('connection_type', 'advertiser')
+            ->when($connectionId, fn ($q) => $q->where('id', $connectionId))
+            ->first();
+
+        $sandbox = (bool) config('services.tiktok_business.sandbox');
+        $requests = [];
+        $blockers = [];
+
+        if ($sandbox) {
+            $blockers[] = 'TIKTOK_BUSINESS_SANDBOX=true is active: syncLeads() routes to /page/lead/mock/get/ instead of production /lead/get/. Set TIKTOK_BUSINESS_SANDBOX=false for real leads.';
+        }
+
+        if (!$connection || !$connection->access_token) {
+            return [
+                'ok' => false,
+                'sandbox' => $sandbox,
+                'blockers' => array_merge($blockers, ['No authorized TikTok Advertiser connection found.']),
+                'requests' => $requests,
+            ];
+        }
+
+        $verified = $this->oauth->verifyAdvertiser($connection);
+        $advertiserIds = (array) ($verified['advertiser_ids'] ?? $connection->advertiser_ids ?? []);
+        $requests[] = [
+            'endpoint' => '/oauth2/advertiser/get/',
+            'advertiser_id' => $advertiserIds[0] ?? $connection->account_id,
+            'http_status' => $verified['verified'] ? 200 : 422,
+            'tiktok_code' => $verified['verified'] ? 0 : null,
+            'tiktok_message' => $verified['message'] ?? null,
+            'record_count' => count($advertiserIds),
+        ];
+
+        $advId = (string) ($advertiserIds[0] ?? $connection->account_id);
+        $advInfo = $this->fetchAdvertiserInfo($connection->access_token, $advId);
+        $region = $this->resolveLeadRegionFromCountry($advInfo['country'] ?? null);
+
+        $requests[] = [
+            'endpoint' => '/advertiser/info/',
+            'advertiser_id' => $advId,
+            'http_status' => $advInfo['http_status'] ?? null,
+            'tiktok_code' => $advInfo['code'] ?? null,
+            'tiktok_message' => $advInfo['message'] ?? null,
+            'role' => $advInfo['role'] ?? null,
+            'country' => $advInfo['country'] ?? null,
+            'resolved_region' => $region,
+        ];
+
+        if (!empty($advInfo['role']) && strtoupper((string) $advInfo['role']) !== 'ADMIN') {
+            $blockers[] = "Authorized TikTok user role is {$advInfo['role']} (ADMIN role required to retrieve Lead Generation PII).";
+        }
+
+        // Test /page/library/get/
+        $libraries = $this->fetchPageLibraries($connection->access_token, $advId, $region, $libDiag);
+        if ($libDiag) {
+            $requests[] = $libDiag;
+        }
+
+        // Test /page/get/ for advertiser_id and each library_id
+        $discoveredForms = [];
+        $targets = [['library_id' => null]];
+        foreach ($libraries as $lib) {
+            $lid = (string) ($lib['library_id'] ?? $lib['id'] ?? '');
+            if ($lid !== '') {
+                $targets[] = ['library_id' => $lid];
+            }
+        }
+
+        foreach ($targets as $t) {
+            $libId = $t['library_id'];
+            $pageRes = $this->leadHttpGet('/page/get/', $connection->access_token, array_filter([
+                'advertiser_id' => $advId,
+                'library_id' => $libId,
+                'page' => 1,
+                'page_size' => 50,
+            ], fn ($v) => $v !== null && $v !== ''), $region);
+
+            $list = $pageRes->successful() && $pageRes->json('code') === 0
+                ? (array) ($pageRes->json('data.list') ?? [])
+                : [];
+            $pageInfo = (array) ($pageRes->json('data.page_info') ?? []);
+
+            $entry = [
+                'endpoint' => '/page/get/',
+                'advertiser_id' => $advId,
+                'library_id' => $libId,
+                'region' => $region,
+                'http_status' => $pageRes->status(),
+                'tiktok_code' => $pageRes->json('code'),
+                'tiktok_message' => $pageRes->json('message'),
+                'record_count' => count($list),
+                'pagination' => $pageInfo ?: ['page' => 1, 'page_size' => 50],
+            ];
+            $requests[] = $entry;
+            $this->logLeadApiCall('/page/get/', $entry);
+
+            foreach ($list as $f) {
+                $pid = (string) ($f['page_id'] ?? $f['id'] ?? '');
+                if ($pid !== '') {
+                    $discoveredForms[] = ['page_id' => $pid, 'library_id' => $libId, 'name' => $f['title'] ?? $f['name'] ?? null];
+                }
+            }
+        }
+
+        $firstForm = $discoveredForms[0] ?? null;
+        if (!$firstForm) {
+            $storedForm = TikTokLeadForm::where('tenant_id', $tenantId)->where('advertiser_id', $advId)->first();
+            if ($storedForm) {
+                $firstForm = ['page_id' => $storedForm->page_id, 'library_id' => $storedForm->library_id, 'name' => $storedForm->name];
+            }
+        }
+
+        if ($firstForm) {
+            // Test /lead/field/get/
+            $fieldRes = $this->leadHttpGet('/lead/field/get/', $connection->access_token, array_filter([
+                'advertiser_id' => $advId,
+                'library_id' => $firstForm['library_id'],
+                'page_id' => $firstForm['page_id'],
+            ], fn ($v) => $v !== null && $v !== ''), $region);
+
+            $requests[] = [
+                'endpoint' => '/lead/field/get/',
+                'advertiser_id' => $advId,
+                'form_id' => $firstForm['page_id'],
+                'library_id' => $firstForm['library_id'],
+                'region' => $region,
+                'http_status' => $fieldRes->status(),
+                'tiktok_code' => $fieldRes->json('code'),
+                'tiktok_message' => $fieldRes->json('message'),
+                'record_count' => count((array) ($fieldRes->json('data.list') ?? $fieldRes->json('data') ?? [])),
+            ];
+
+            // Test /lead/get/
+            $leadRes = $this->leadHttpGet('/lead/get/', $connection->access_token, array_filter([
+                'advertiser_id' => $advId,
+                'library_id' => $firstForm['library_id'],
+                'page_id' => $firstForm['page_id'],
+                'lead_source' => 'INSTANT_FORM',
+                'page' => 1,
+                'page_size' => 50,
+            ], fn ($v) => $v !== null && $v !== ''), $region);
+
+            $leadRows = $leadRes->successful() && $leadRes->json('code') === 0
+                ? (array) ($leadRes->json('data.list') ?? $leadRes->json('data.leads') ?? [])
+                : [];
+            $leadEntry = [
+                'endpoint' => '/lead/get/',
+                'advertiser_id' => $advId,
+                'form_id' => $firstForm['page_id'],
+                'library_id' => $firstForm['library_id'],
+                'region' => $region,
+                'http_status' => $leadRes->status(),
+                'tiktok_code' => $leadRes->json('code'),
+                'tiktok_message' => $leadRes->json('message'),
+                'record_count' => count($leadRows),
+                'pagination' => (array) ($leadRes->json('data.page_info') ?? ['page' => 1, 'page_size' => 50]),
+            ];
+            $requests[] = $leadEntry;
+            $this->logLeadApiCall('/lead/get/', $leadEntry);
+        } else {
+            $blockers[] = 'No Instant Forms were returned by /page/get/ or /page/library/get/ for Advertiser ' . $advId . '.';
+        }
+
+        // Test /page/lead/task/
+        $taskRes = $this->leadHttpGet('/page/lead/task/', $connection->access_token, array_filter([
+            'advertiser_id' => $advId,
+            'page_id' => $firstForm['page_id'] ?? null,
+        ], fn ($v) => $v !== null && $v !== ''), $region);
+
+        $requests[] = [
+            'endpoint' => '/page/lead/task/',
+            'advertiser_id' => $advId,
+            'form_id' => $firstForm['page_id'] ?? null,
+            'region' => $region,
+            'http_status' => $taskRes->status(),
+            'tiktok_code' => $taskRes->json('code'),
+            'tiktok_message' => $taskRes->json('message'),
+            'record_count' => count((array) ($taskRes->json('data.list') ?? [])),
+        ];
+
+        return [
+            'ok' => empty($blockers),
+            'sandbox' => $sandbox,
+            'advertiser_id' => $advId,
+            'role' => $advInfo['role'] ?? null,
+            'country' => $advInfo['country'] ?? null,
+            'region' => $region,
+            'webhook_secret_configured' => filled(config('services.tiktok_business.webhook_secret')),
+            'webhook_url' => url('/api/v1/social/tiktok-business/webhook/leads'),
+            'discovered_forms' => $discoveredForms,
+            'blockers' => $blockers,
+            'requests' => $requests,
+        ];
+    }
+
+    private function fetchAdvertiserInfo(#[\SensitiveParameter] string $accessToken, string $advertiserId): array
+    {
+        try {
+            $response = $this->leadHttpGet('/advertiser/info/', $accessToken, [
+                'advertiser_ids' => json_encode([$advertiserId]),
+                'fields' => json_encode(['advertiser_id', 'name', 'role', 'status', 'country', 'timezone', 'company']),
+            ]);
+
+            $row = (array) ($response->json('data.list.0') ?? []);
+            $this->logLeadApiCall('/advertiser/info/', [
+                'advertiser_id' => $advertiserId,
+                'http_status' => $response->status(),
+                'tiktok_code' => $response->json('code'),
+                'tiktok_message' => $response->json('message'),
+                'record_count' => $row ? 1 : 0,
+            ]);
+
+            return [
+                'http_status' => $response->status(),
+                'code' => $response->json('code'),
+                'message' => $response->json('message'),
+                'role' => $row['role'] ?? null,
+                'country' => $row['country'] ?? null,
+                'timezone' => $row['timezone'] ?? null,
+            ];
+        } catch (\Throwable $e) {
+            return ['http_status' => 0, 'code' => null, 'message' => $e->getMessage()];
+        }
+    }
+
+    private function fetchPageLibraries(#[\SensitiveParameter] string $accessToken, string $advertiserId, ?string $region = null, ?array &$diag = null): array
+    {
+        try {
+            $response = $this->leadHttpGet('/page/library/get/', $accessToken, [
+                'advertiser_id' => $advertiserId,
+                'page' => 1,
+                'page_size' => 50,
+            ], $region);
+
+            $list = $response->successful() && $response->json('code') === 0
+                ? (array) ($response->json('data.list') ?? $response->json('data.libraries') ?? [])
+                : [];
+
+            $diag = [
+                'endpoint' => '/page/library/get/',
+                'advertiser_id' => $advertiserId,
+                'region' => $region,
+                'http_status' => $response->status(),
+                'tiktok_code' => $response->json('code'),
+                'tiktok_message' => $response->json('message'),
+                'record_count' => count($list),
+                'pagination' => (array) ($response->json('data.page_info') ?? ['page' => 1, 'page_size' => 50]),
+            ];
+            $this->logLeadApiCall('/page/library/get/', $diag);
+
+            return $list;
+        } catch (\Throwable $e) {
+            $diag = [
+                'endpoint' => '/page/library/get/',
+                'advertiser_id' => $advertiserId,
+                'http_status' => 0,
+                'tiktok_message' => $e->getMessage(),
+                'record_count' => 0,
+            ];
+            return [];
+        }
+    }
+
+    private function resolveLeadRegionFromCountry(?string $country): ?string
+    {
+        $c = strtoupper(trim((string) $country));
+        if ($c === '') {
+            return null;
+        }
+        $euCountries = [
+            'AT', 'BE', 'BG', 'HR', 'CY', 'CZ', 'DK', 'EE', 'FI', 'FR', 'DE', 'GR', 'HU', 'IS',
+            'IE', 'IT', 'LV', 'LI', 'LT', 'LU', 'MT', 'NL', 'NO', 'PL', 'PT', 'RO', 'SK', 'SI',
+            'ES', 'SE', 'GB', 'UK', 'CH',
+        ];
+        if (in_array($c, $euCountries, true)) {
+            return 'EU';
+        }
+        if ($c === 'US') {
+            return 'US';
+        }
+        return null;
+    }
+
+    private function leadHttpGet(string $path, #[\SensitiveParameter] string $accessToken, array $query, ?string $region = null): \Illuminate\Http\Client\Response
+    {
+        $headers = ['Access-Token' => $accessToken];
+        if ($region) {
+            $headers['x-lead-region'] = $region;
+        }
+
+        return Http::acceptJson()
+            ->withOptions(['allow_redirects' => false])
+            ->timeout(15)
+            ->retry(2, 300, fn ($e) => $e instanceof \Illuminate\Http\Client\ConnectionException, throw: false)
+            ->withHeaders($headers)
+            ->get(self::BUSINESS_API . $path, $query);
+    }
+
+    private function logLeadApiCall(string $endpoint, array $context): void
+    {
+        Log::info('[TikTokLeadGen] API request', array_filter([
+            'endpoint' => $endpoint,
+            'advertiser_id' => $context['advertiser_id'] ?? null,
+            'form_id' => $context['form_id'] ?? null,
+            'library_id' => $context['library_id'] ?? null,
+            'region' => $context['region'] ?? null,
+            'http_status' => $context['http_status'] ?? null,
+            'tiktok_code' => $context['tiktok_code'] ?? null,
+            'tiktok_message' => $context['tiktok_message'] ?? null,
+            'record_count' => $context['record_count'] ?? 0,
+            'pagination' => $context['pagination'] ?? null,
+        ], fn ($v) => $v !== null && $v !== ''));
     }
 }
