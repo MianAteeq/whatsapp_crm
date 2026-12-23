@@ -661,6 +661,7 @@ class TikTokAccountsApiService
         }
 
         // Auto-sync & auto-verify the shared ThrobTech media domain for newly connected customer accounts
+        $detail = '';
         if ($mediaHost !== '' && $this->hostMatchesProperty($mediaHost, $this->defaultMediaHost())) {
             try {
                 foreach ($this->listUrlProperties($connection) as $synced) {
@@ -668,8 +669,8 @@ class TikTokAccountsApiService
                         return;
                     }
                 }
-            } catch (RuntimeException) {
-                // Fall through to add/verify
+            } catch (RuntimeException $e) {
+                $detail = $e->getMessage();
             }
 
             try {
@@ -685,13 +686,15 @@ class TikTokAccountsApiService
                 if ($existing->status === 'verified') {
                     return;
                 }
-            } catch (RuntimeException) {
-                // Fall through to clear error below
+                $sigNote = $existing->signature ? " (DNS TXT: {$existing->signature})" : '';
+                $detail = ($existing->last_error ?: "Status: {$existing->status}") . $sigNote;
+            } catch (RuntimeException $e) {
+                $detail = $e->getMessage();
             }
         }
 
         throw new RuntimeException(
-            "Media domain \"{$mediaHost}\" is not verified for TikTok account \"{$connection->name}\". Register and verify the URL property for this account before publishing.",
+            "Media domain \"{$mediaHost}\" is not verified for TikTok account \"{$connection->name}\"." . ($detail !== '' ? " {$detail}" : ' Register and verify the URL property for this account before publishing.'),
             422
         );
     }
