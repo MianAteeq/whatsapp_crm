@@ -1480,7 +1480,12 @@ class TikTokBusinessController extends Controller
         $leadsStatus = $this->resolveLeadsStatus($appConfigured, $oauth->advertiserEnabled(), $sandbox, $advertiserAccounts->first());
         $accountsStatus = $this->resolveAccountsStatus($appConfigured, $oauth->accountsEnabled(), $sandbox, $accountsApiConnections->first());
 
-        $forms = TikTokLeadForm::where('tenant_id', $tenantId)->latest('id')->limit(20)->get(['id', 'advertiser_id', 'page_id', 'name', 'status', 'last_synced_at']);
+        $activeAdvId = (string) ($advertiserAccounts->first()?->advertiser_ids[0] ?? '');
+        $formsQuery = TikTokLeadForm::where('tenant_id', $tenantId);
+        if ($activeAdvId !== '') {
+            $formsQuery->orderByRaw('CASE WHEN advertiser_id = ? THEN 0 ELSE 1 END', [$activeAdvId]);
+        }
+        $forms = $formsQuery->latest('id')->limit(100)->get(['id', 'advertiser_id', 'page_id', 'name', 'status', 'last_synced_at']);
         $submissionsCount = TikTokLeadSubmission::where('tenant_id', $tenantId)->count();
 
         $accountsApi ??= app(TikTokAccountsApiService::class);
