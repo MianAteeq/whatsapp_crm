@@ -166,7 +166,22 @@ class TikTokAccountsApiService
 
         $response = $this->request('get', '/business/video/list/', $connection->access_token, $query);
 
-        // If full engagement fields are rejected due to scope/account-type limits, retry with basic video fields
+        // If extended analytics fields (reach/watch_time) are rejected, first retry with core engagement metrics, then basic video fields
+        if ($response->status() === 403 || in_array($response->json('code'), [40001, 40002, 40130, 40301], true)) {
+            $query['fields'] = json_encode([
+                'item_id',
+                'caption',
+                'create_time',
+                'share_url',
+                'thumbnail_url',
+                'video_views',
+                'likes',
+                'comments',
+                'shares',
+            ]);
+            $response = $this->request('get', '/business/video/list/', $connection->access_token, $query);
+        }
+
         if ($response->status() === 403 || in_array($response->json('code'), [40001, 40002, 40130, 40301], true)) {
             $query['fields'] = json_encode([
                 'item_id',
