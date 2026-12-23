@@ -45,11 +45,11 @@ class TikTokAccountsApiService
         };
 
         return [
-            'insights' => $resolve(['user.info.stats', 'user.info.profile', 'user.info.basic']),
+            'insights' => $resolve(['user.info.stats', 'user.info.profile']),
             'videos' => $resolve(['video.list']),
             'comments' => $resolve(['comment.list', 'comment.list.manage']),
             'publishing' => $resolve(['video.publish']),
-            'account_management' => $resolve(['user.info.stats', 'user.info.profile', 'user.info.basic']),
+            'account_management' => $resolve(['user.info.stats', 'user.info.profile']),
             'account_media' => $resolve(['video.list']),
             'comment_management' => $resolve(['comment.list', 'comment.list.manage']),
             'video_publishing' => $resolve(['video.publish']),
