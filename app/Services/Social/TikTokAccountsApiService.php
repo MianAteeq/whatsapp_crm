@@ -94,7 +94,7 @@ class TikTokAccountsApiService
                 ]),
             ]);
 
-            if ($response->status() === 403 || in_array($response->json('code'), [40001, 40002, 40301], true)) {
+            if ($response->status() === 403 || in_array($response->json('code'), [40001, 40002, 40130, 40301], true)) {
                 $response = $this->request('get', '/business/get/', $connection->access_token, [
                     'business_id' => $connection->account_id,
                     'fields' => json_encode([
@@ -104,6 +104,16 @@ class TikTokAccountsApiService
                         'followers_count',
                     ]),
                 ]);
+                if ($response->status() === 403 || in_array($response->json('code'), [40001, 40002, 40130, 40301], true)) {
+                    $response = $this->request('get', '/business/get/', $connection->access_token, [
+                        'business_id' => $connection->account_id,
+                        'fields' => json_encode([
+                            'display_name',
+                            'username',
+                            'profile_image',
+                        ]),
+                    ]);
+                }
             }
 
             $this->assertOk($response, 'Failed to retrieve TikTok account insights.');
@@ -157,7 +167,7 @@ class TikTokAccountsApiService
         $response = $this->request('get', '/business/video/list/', $connection->access_token, $query);
 
         // If full engagement fields are rejected due to scope/account-type limits, retry with basic video fields
-        if ($response->status() === 403 || in_array($response->json('code'), [40001, 40002, 40301], true)) {
+        if ($response->status() === 403 || in_array($response->json('code'), [40001, 40002, 40130, 40301], true)) {
             $query['fields'] = json_encode([
                 'item_id',
                 'caption',
