@@ -418,13 +418,14 @@ class TikTokLeadGenService
         }
     }
 
-    public function syncAllForTenant(int $tenantId, string $syncType = 'manual'): array
+    public function syncAllForTenant(int $tenantId, string $syncType = 'manual', array $advertiserIds = []): array
     {
         $advertiserConns = TikTokBusinessConnection::where('tenant_id', $tenantId)
             ->where('connection_type', 'advertiser')
             ->whereNotNull('access_token')
             ->get();
 
+        $filterAdvIds = array_values(array_filter(array_map('strval', $advertiserIds)));
         $formsSynced = 0;
         $leadsCreated = 0;
         $duplicates = 0;
@@ -434,12 +435,19 @@ class TikTokLeadGenService
             try {
                 $formSync = $this->syncForms($tenantId, $conn->id);
                 $formsSynced += (int) ($formSync['synced'] ?? 0);
+                foreach ((array) ($formSync['lead_sync_errors'] ?? []) as $err) {
+                    $errors[] = "Form {$err['form_name']}: {$err['error']}";
+                }
             } catch (RuntimeException $e) {
                 $errors[] = "Advertiser {$conn->name}: {$e->getMessage()}";
             }
         }
 
-        $forms = TikTokLeadForm::where('tenant_id', $tenantId)->get();
+        $formsQuery = TikTokLeadForm::where('tenant_id', $tenantId);
+        if (!empty($filterAdvIds)) {
+            $formsQuery->whereIn('advertiser_id', $filterAdvIds);
+        }
+        $forms = $formsQuery->get();
         foreach ($forms as $form) {
             try {
                 $res = $this->syncLeads($tenantId, $form->id, $syncType);

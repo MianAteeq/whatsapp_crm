@@ -1055,7 +1055,15 @@ class TikTokBusinessController extends Controller
         if ($request->filled('lead_status')) {
             $query->where('lead_status', (string) $request->query('lead_status'));
         }
-        if ($request->filled('account_id')) {
+        if ($request->filled('account_ids')) {
+            $ids = is_array($request->query('account_ids'))
+                ? $request->query('account_ids')
+                : explode(',', (string) $request->query('account_ids'));
+            $ids = array_values(array_filter(array_map('trim', $ids)));
+            if (!empty($ids)) {
+                $query->whereIn('platform_account_id', $ids);
+            }
+        } elseif ($request->filled('account_id')) {
             $query->where('platform_account_id', (string) $request->query('account_id'));
         }
         if ($request->filled('campaign')) {
@@ -1077,9 +1085,11 @@ class TikTokBusinessController extends Controller
             $query->whereDate('created_at', '<=', (string) $request->query('date_to'));
         }
 
+        $perPage = max(10, min(100, (int) $request->query('per_page', 20)));
+
         return response()->json([
             'success' => true,
-            'data' => $query->orderByDesc('created_at')->paginate(25),
+            'data' => $query->orderByDesc('created_at')->paginate($perPage),
         ]);
     }
 
@@ -1087,7 +1097,26 @@ class TikTokBusinessController extends Controller
     {
         $tenantId = $this->tenant($request);
         $runLive = $request->boolean('live', false);
+        $selectedAdvIds = [];
+        if ($request->filled('account_ids')) {
+            $rawIds = is_array($request->query('account_ids'))
+                ? $request->query('account_ids')
+                : explode(',', (string) $request->query('account_ids'));
+            $selectedAdvIds = array_values(array_filter(array_map('trim', $rawIds)));
+        } elseif ($request->filled('account_id')) {
+            $selectedAdvIds = [trim((string) $request->query('account_id'))];
+        }
+
         $base = TikTokLeadSubmission::where('tenant_id', $tenantId);
+        if (!empty($selectedAdvIds)) {
+            $base->whereIn('platform_account_id', $selectedAdvIds);
+        }
+
+        $formsBase = TikTokLeadForm::where('tenant_id', $tenantId);
+        if (!empty($selectedAdvIds)) {
+            $formsBase->whereIn('advertiser_id', $selectedAdvIds);
+        }
+        $totalFormsCount = (clone $formsBase)->distinct('page_id')->count('page_id');
 
         $bySource = (clone $base)->selectRaw('source_type, COUNT(*) as total')->groupBy('source_type')->pluck('total', 'source_type');
         $byStatus = (clone $base)->selectRaw('lead_status, COUNT(*) as total')->groupBy('lead_status')->pluck('total', 'lead_status');
@@ -1117,9 +1146,50 @@ class TikTokBusinessController extends Controller
             ->limit(10)
             ->get();
 
+        $advertiserConnections = $connections->where('connection_type', 'advertiser')->values();
+        $formsPerAdv = TikTokLeadForm::where('tenant_id', $tenantId)
+            ->selectRaw('advertiser_id, COUNT(*) as forms_count, MAX(last_synced_at) as last_synced_at')
+            ->groupBy('advertiser_id')
+            ->get()
+            ->keyBy('advertiser_id');
+        $leadsPerAdv = TikTokLeadSubmission::where('tenant_id', $tenantId)
+            ->selectRaw('platform_account_id, COUNT(*) as leads_count')
+            ->groupBy('platform_account_id')
+            ->pluck('leads_count', 'platform_account_id');
+        $campaignsPerAdv = TikTokLeadSubmission::where('tenant_id', $tenantId)
+            ->whereNotNull('campaign_id')
+            ->selectRaw('platform_account_id, COUNT(DISTINCT campaign_id) as campaigns_count')
+            ->groupBy('platform_account_id')
+            ->pluck('campaigns_count', 'platform_account_id');
+
+        $advertiserSummaries = [];
+        foreach ($advertiserConnections as $c) {
+            $ids = (array) ($c->advertiser_ids ?? []);
+            if (empty($ids) && $c->account_id) {
+                $ids = [$c->account_id];
+            }
+            $authStatus = ($c->expires_at && $c->expires_at->isPast()) ? 'token_expired' : ($c->status ?: 'connected');
+            foreach ($ids as $advId) {
+                $advIdStr = (string) $advId;
+                $meta = (array) ($c->metadata['advertisers'][$advIdStr] ?? []);
+                $fRow = $formsPerAdv->get($advIdStr);
+                $advertiserSummaries[] = [
+                    'connection_id' => $c->id,
+                    'advertiser_id' => $advIdStr,
+                    'name' => (string) ($meta['advertiser_name'] ?? $meta['name'] ?? ($advIdStr === (string) $c->account_id ? $c->name : ('Advertiser ' . $advIdStr))),
+                    'forms_count' => (int) ($fRow->forms_count ?? 0),
+                    'leads_count' => (int) ($leadsPerAdv[$advIdStr] ?? 0),
+                    'campaigns_count' => (int) ($campaignsPerAdv[$advIdStr] ?? 0),
+                    'last_synced_at' => $fRow?->last_synced_at ? \Illuminate\Support\Carbon::parse($fRow->last_synced_at)->toIso8601String() : null,
+                    'status' => $authStatus,
+                ];
+            }
+        }
+
         return response()->json([
             'success' => true,
             'metrics' => [
+                'total_forms' => (int) $totalFormsCount,
                 'total' => (int) $bySource->sum(),
                 'instant_form' => (int) ($bySource['instant_form'] ?? 0),
                 'direct_message' => (int) ($bySource['direct_message'] ?? 0),
@@ -1129,6 +1199,7 @@ class TikTokBusinessController extends Controller
                 'qualified' => (int) (($byStatus['qualified'] ?? 0) + (clone $base)->where('ai_score', '>=', 70)->where('lead_status', '!=', 'qualified')->count()),
                 'converted' => (int) ($byStatus['converted'] ?? 0),
             ],
+            'advertisers' => $advertiserSummaries,
             'capabilities' => $capabilities,
             'campaigns' => $campaigns,
             'agents' => $agents,
@@ -1144,8 +1215,16 @@ class TikTokBusinessController extends Controller
 
     public function syncAllLeads(Request $request, TikTokLeadGenService $leads)
     {
+        $advIds = [];
+        if ($request->filled('advertiser_ids')) {
+            $raw = $request->input('advertiser_ids');
+            $advIds = is_array($raw) ? array_values(array_filter(array_map('strval', $raw))) : [trim((string) $raw)];
+        } elseif ($request->filled('advertiser_id')) {
+            $advIds = [trim((string) $request->input('advertiser_id'))];
+        }
+
         try {
-            return response()->json(['success' => true] + $leads->syncAllForTenant($this->tenant($request), 'manual'));
+            return response()->json(['success' => true] + $leads->syncAllForTenant($this->tenant($request), 'manual', $advIds));
         } catch (RuntimeException $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], $e->getCode() >= 400 ? $e->getCode() : 422);
         }
