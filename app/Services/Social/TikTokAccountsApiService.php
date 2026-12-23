@@ -660,6 +660,36 @@ class TikTokAccountsApiService
             }
         }
 
+        // Auto-sync & auto-verify the shared ThrobTech media domain for newly connected customer accounts
+        if ($mediaHost !== '' && $this->hostMatchesProperty($mediaHost, $this->defaultMediaHost())) {
+            try {
+                foreach ($this->listUrlProperties($connection) as $synced) {
+                    if ($synced->status === 'verified' && $this->hostMatchesProperty($mediaHost, (string) $synced->host)) {
+                        return;
+                    }
+                }
+            } catch (RuntimeException) {
+                // Fall through to add/verify
+            }
+
+            try {
+                $existing = TikTokBusinessUrlProperty::where('tiktok_business_connection_id', $connection->id)
+                    ->where('host', $mediaHost)
+                    ->first();
+                if (!$existing) {
+                    $existing = $this->addUrlProperty($connection, $mediaHost);
+                }
+                if ($existing->status !== 'verified') {
+                    $existing = $this->verifyUrlProperty($connection, $mediaHost);
+                }
+                if ($existing->status === 'verified') {
+                    return;
+                }
+            } catch (RuntimeException) {
+                // Fall through to clear error below
+            }
+        }
+
         throw new RuntimeException(
             "Media domain \"{$mediaHost}\" is not verified for TikTok account \"{$connection->name}\". Register and verify the URL property for this account before publishing.",
             422
