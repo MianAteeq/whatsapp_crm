@@ -1324,7 +1324,51 @@ class TikTokBusinessController extends Controller
             }
         }
 
-        // 4. Organic Profile Inquiries (Non-DM) - No official TikTok API exists
+        // 4. TikTok Accounts Video Listing & Insights (video.list / user.info.stats)
+        $hasVideoScope = in_array('video.list', $accScopes, true);
+        $videosCap = [
+            'feature' => 'TikTok Video Listing & Insights',
+            'api_access' => 'authorization_required',
+            'permission_status' => $accConn
+                ? ($hasVideoScope ? 'Granted (video.list)' : 'Missing video.list scope')
+                : 'TikTok Business Account not connected',
+            'account_eligibility' => $accConn ? ('@' . ($accConn->username ?: $accConn->name)) : 'Connect TikTok Business Account',
+            'implementation_status' => 'Implemented (Posts Page & Videos Tab)',
+            'missing_approval' => $accConn ? ($hasVideoScope ? null : 'video.list') : 'Connect TikTok Business Account',
+            'api_code' => null,
+            'api_message' => null,
+            'request_id' => null,
+        ];
+
+        if ($accConn && $accConn->access_token) {
+            if (!$hasVideoScope) {
+                $videosCap['api_access'] = 'permission_missing';
+                $videosCap['api_message'] = 'Token does not include video.list scope. Reconnect TikTok Business Account.';
+            } elseif ($runLive) {
+                $vProbe = $this->probeTikTokEndpoint(
+                    'https://business-api.tiktok.com/open_api/v1.3/business/video/list/',
+                    $accConn->access_token,
+                    ['business_id' => $accConn->account_id, 'max_count' => 5, 'fields' => json_encode(['item_id'])]
+                );
+                $videosCap['api_code'] = $vProbe['code'];
+                $videosCap['api_message'] = $vProbe['message'];
+                $videosCap['request_id'] = $vProbe['request_id'];
+                if ($vProbe['ok']) {
+                    $vids = (array) ($vProbe['data']['videos'] ?? $vProbe['data']['list'] ?? []);
+                    $videosCap['api_access'] = empty($vids) ? 'zero_available_data' : 'connected';
+                    $videosCap['api_message'] = empty($vids)
+                        ? 'Approved & accessible, but TikTok returned 0 videos.'
+                        : 'Approved & accessible: ' . count($vids) . ' video(s) returned.';
+                } else {
+                    $videosCap['api_access'] = $this->classifyTikTokProbeStatus($vProbe);
+                }
+            } else {
+                $videosCap['api_access'] = $accConn->status === 'connected' ? 'connected' : ($accConn->status ?: 'pending_app_approval');
+                $videosCap['api_message'] = 'Click Diagnose API to test live /business/video/list/ access.';
+            }
+        }
+
+        // 5. Organic Profile Inquiries (Non-DM) - No official TikTok API exists
         $organicCap = [
             'feature' => 'Organic Profile Inquiries (Non-DM)',
             'api_access' => 'unavailable',
@@ -1337,7 +1381,7 @@ class TikTokBusinessController extends Controller
             'request_id' => null,
         ];
 
-        return [$leadCap, $msgCap, $commentCap, $organicCap];
+        return [$leadCap, $msgCap, $commentCap, $videosCap, $organicCap];
     }
 
     private function probeTikTokEndpoint(string $url, #[\SensitiveParameter] string $accessToken, array $query): array
