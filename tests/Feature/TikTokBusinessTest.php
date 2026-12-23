@@ -1108,6 +1108,67 @@ class TikTokBusinessTest extends TestCase
             ->assertOk();
     }
 
+    public function test_live_capability_diagnostics_distinguishes_zero_data_missing_permission_and_pending_approval(): void
+    {
+        $user = $this->user();
+
+        $advConn = TikTokBusinessConnection::create([
+            'tenant_id' => $user->tenant_id,
+            'connection_type' => 'advertiser',
+            'account_id' => 'adv-777',
+            'name' => 'Advertiser 777',
+            'access_token' => 'adv-token-777',
+            'advertiser_ids' => ['adv-777'],
+            'granted_scopes' => ['18000000', '12000000', '6'],
+            'status' => 'connected',
+        ]);
+
+        TikTokBusinessConnection::create([
+            'tenant_id' => $user->tenant_id,
+            'connection_type' => 'accounts_api',
+            'account_id' => 'acc-777',
+            'name' => 'THROBTECH',
+            'username' => 'throbtech',
+            'access_token' => 'acc-token-777',
+            'granted_scopes' => ['user.info.basic', 'comment.list'],
+            'status' => 'connected',
+        ]);
+
+        Http::fake([
+            'business-api.tiktok.com/open_api/v1.3/page/get/*' => Http::response([
+                'code' => 0,
+                'request_id' => 'req-page-zero',
+                'data' => [
+                    'list' => [],
+                    'page_info' => ['total_number' => 0, 'total_page' => 1],
+                ],
+            ]),
+            'business-api.tiktok.com/open_api/v1.3/business/video/list/*' => Http::response([
+                'code' => 40001,
+                'message' => 'The user did not authorize the scope required for completing this request.',
+                'request_id' => 'req-vid-40001',
+            ], 403),
+        ]);
+
+        $res = $this->actingAs($user, 'sanctum')
+            ->getJson(self::API . '/leads/dashboard?live=1')
+            ->assertOk();
+
+        $caps = collect($res->json('capabilities'))->keyBy('feature');
+        $this->assertSame('zero_available_data', $caps['Instant Lead Generation Forms']['api_access']);
+        $this->assertSame('req-page-zero', $caps['Instant Lead Generation Forms']['request_id']);
+        $this->assertSame('pending_app_approval', $caps['TikTok Direct Messages & Messaging Ads']['api_access']);
+        $this->assertSame('permission_missing', $caps['Comment-to-Lead Inquiry Capture']['api_access']);
+        $this->assertSame(40001, $caps['Comment-to-Lead Inquiry Capture']['api_code']);
+        $this->assertSame('req-vid-40001', $caps['Comment-to-Lead Inquiry Capture']['request_id']);
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson(self::API . '/leads/' . $advConn->id . '/forms/sync')
+            ->assertOk()
+            ->assertJsonPath('synced', 0)
+            ->assertJsonPath('status', 'zero_available_data');
+    }
+
     private function user(): User
     {
         $tenant = DB::table('tenants')->insertGetId(['name' => 'Test Tenant']);

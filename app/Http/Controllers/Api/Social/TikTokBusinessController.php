@@ -1035,6 +1035,7 @@ class TikTokBusinessController extends Controller
     public function leadsDashboard(Request $request, TikTokBusinessOAuth $oauth)
     {
         $tenantId = $this->tenant($request);
+        $runLive = $request->boolean('live', false);
         $base = TikTokLeadSubmission::where('tenant_id', $tenantId);
 
         $bySource = (clone $base)->selectRaw('source_type, COUNT(*) as total')->groupBy('source_type')->pluck('total', 'source_type');
@@ -1045,43 +1046,7 @@ class TikTokBusinessController extends Controller
         $msgConn = $connections->where('connection_type', 'messaging_account')->first();
         $accConn = $connections->where('connection_type', 'accounts_api')->first();
 
-        $advScopes = array_map('strval', (array) ($advConn?->granted_scopes ?? []));
-        $accScopes = array_map('strtolower', (array) ($accConn?->granted_scopes ?? []));
-
-        $capabilities = [
-            [
-                'feature' => 'Instant Lead Generation Forms',
-                'api_access' => $advConn && in_array('18000000', $advScopes, true) ? 'connected' : 'authorization_required',
-                'permission_status' => in_array('18000000', $advScopes, true) ? 'Granted (Lead Management 18000000)' : 'Missing Lead Management scope',
-                'account_eligibility' => $advConn ? 'Advertiser ' . ($advConn->advertiser_ids[0] ?? $advConn->account_id) : 'Not connected',
-                'implementation_status' => 'Implemented (Forms, Polling, Webhooks, Tasks)',
-                'missing_approval' => $advConn ? null : 'Authorize Advertiser account',
-            ],
-            [
-                'feature' => 'TikTok Direct Messages & Messaging Ads',
-                'api_access' => config('services.tiktok_business.messaging_approved') && $msgConn ? 'connected' : 'pending_app_approval',
-                'permission_status' => config('services.tiktok_business.messaging_approved') ? 'Approved' : 'Pending TikTok Business Messaging API Approval',
-                'account_eligibility' => $msgConn ? $msgConn->name : 'Requires Business Messaging solution activation',
-                'implementation_status' => 'Webhook & Conversation Sync Ready',
-                'missing_approval' => config('services.tiktok_business.messaging_approved') ? null : 'Business Messaging API (im.message.read, im.message.send)',
-            ],
-            [
-                'feature' => 'Comment-to-Lead Inquiry Capture',
-                'api_access' => $accConn && in_array('comment.list', $accScopes, true) ? 'connected' : 'authorization_required',
-                'permission_status' => in_array('comment.list', $accScopes, true) ? 'Granted (comment.list)' : 'Missing comment.list scope',
-                'account_eligibility' => $accConn ? ('@' . ($accConn->username ?: $accConn->name)) : 'Not connected',
-                'implementation_status' => 'Implemented (Opt-in Comment Promotion)',
-                'missing_approval' => null,
-            ],
-            [
-                'feature' => 'Organic Profile Inquiries (Non-DM)',
-                'api_access' => 'unavailable',
-                'permission_status' => 'No Official TikTok API Endpoint',
-                'account_eligibility' => 'Not exposed by TikTok Business API',
-                'implementation_status' => 'Captured via DM or Comments when available',
-                'missing_approval' => 'TikTok does not provide a separate profile inquiry API',
-            ],
-        ];
+        $capabilities = $this->buildLeadCapabilitiesDiagnostics($tenantId, $advConn, $msgConn, $accConn, $oauth, $runLive);
 
         $campaigns = (clone $base)
             ->whereNotNull('campaign_name')
@@ -1183,6 +1148,240 @@ class TikTokBusinessController extends Controller
 
         $res = $accountsApi->promoteCommentToLead($tenantId, $comment);
         return response()->json(['success' => true] + $res);
+    }
+
+    private function buildLeadCapabilitiesDiagnostics(
+        int $tenantId,
+        ?TikTokBusinessConnection $advConn,
+        ?TikTokBusinessConnection $msgConn,
+        ?TikTokBusinessConnection $accConn,
+        TikTokBusinessOAuth $oauth,
+        bool $runLive
+    ): array {
+        $advScopes = array_map('strval', (array) ($advConn?->granted_scopes ?? []));
+        $msgScopes = array_map('strtolower', (array) ($msgConn?->granted_scopes ?? []));
+        $accScopes = array_map('strtolower', (array) ($accConn?->granted_scopes ?? []));
+
+        // 1. Instant Lead Generation Forms (Advertiser + Lead Management + Creative Management /page/get/)
+        $leadCap = [
+            'feature' => 'Instant Lead Generation Forms',
+            'api_access' => 'authorization_required',
+            'permission_status' => 'Not connected',
+            'account_eligibility' => 'No Advertiser account connected',
+            'implementation_status' => 'Implemented (Forms, Polling, Webhooks, Tasks)',
+            'missing_approval' => 'Connect Advertiser account',
+            'api_code' => null,
+            'api_message' => null,
+            'request_id' => null,
+        ];
+
+        if ($advConn && $advConn->access_token) {
+            $advId = (string) ($advConn->advertiser_ids[0] ?? $advConn->account_id);
+            $hasLeadScope = in_array('18000000', $advScopes, true);
+            $hasCreativeScope = in_array('6', $advScopes, true) || in_array('19000000', $advScopes, true);
+            $formsCount = TikTokLeadForm::where('tenant_id', $tenantId)->count();
+            $leadsCount = TikTokLeadSubmission::where('tenant_id', $tenantId)->where('source_type', 'instant_form')->count();
+
+            $leadCap['account_eligibility'] = 'Advertiser ' . $advId;
+            $leadCap['permission_status'] = trim(implode(' · ', array_filter([
+                $hasLeadScope ? 'Lead Management (18000000)' : 'Missing Lead Management (18000000)',
+                $hasCreativeScope ? 'Creative/Instant Page' : 'Creative/Instant Page scope unverified',
+            ])));
+            $leadCap['missing_approval'] = !$hasLeadScope ? 'Lead Management (18000000)' : null;
+
+            if (!$hasLeadScope) {
+                $leadCap['api_access'] = 'permission_missing';
+            } elseif ($runLive) {
+                $probe = $this->probeTikTokEndpoint(
+                    'https://business-api.tiktok.com/open_api/v1.3/page/get/',
+                    $advConn->access_token,
+                    ['advertiser_id' => $advId, 'page_size' => 1]
+                );
+                $leadCap['api_code'] = $probe['code'];
+                $leadCap['api_message'] = $probe['message'];
+                $leadCap['request_id'] = $probe['request_id'];
+
+                if ($probe['ok']) {
+                    $list = (array) ($probe['data']['list'] ?? []);
+                    $totalNum = (int) ($probe['data']['page_info']['total_number'] ?? count($list));
+                    if ($totalNum === 0 && $formsCount === 0) {
+                        $leadCap['api_access'] = 'zero_available_data';
+                        $leadCap['api_message'] = 'TikTok API /page/get/ succeeded (code 0), but returned 0 Instant Forms for Advertiser ' . $advId . '.';
+                    } else {
+                        $leadCap['api_access'] = 'connected';
+                        $leadCap['api_message'] = "Verified: {$totalNum} Instant Form(s) on TikTok, {$leadsCount} lead(s) in CRM.";
+                    }
+                } else {
+                    $leadCap['api_access'] = $this->classifyTikTokProbeStatus($probe);
+                }
+            } else {
+                $leadCap['api_access'] = $formsCount > 0 ? 'connected' : 'zero_available_data';
+                $leadCap['api_message'] = $formsCount > 0
+                    ? "{$formsCount} Instant Form(s) synced, {$leadsCount} lead(s) stored."
+                    : 'Advertiser connected. Click Sync Forms or Diagnose API to query TikTok.';
+            }
+        }
+
+        // 2. TikTok Direct Messages & Messaging Ads (strictly independent from Lead Management)
+        $hasMsgScopes = in_array('im.message.read', $msgScopes, true) && in_array('im.message.send', $msgScopes, true);
+        $msgApproved = (bool) config('services.tiktok_business.messaging_approved');
+        $msgCap = [
+            'feature' => 'TikTok Direct Messages & Messaging Ads',
+            'api_access' => 'pending_app_approval',
+            'permission_status' => $msgApproved ? 'Approved in config' : 'Not enabled on TikTok Business App',
+            'account_eligibility' => $msgConn ? $msgConn->name : 'Requires Business Messaging solution activation & OAuth',
+            'implementation_status' => 'Webhook & Conversation Sync Ready',
+            'missing_approval' => $msgApproved ? ($hasMsgScopes ? null : 'Missing im.message.read / im.message.send') : 'Business Messaging API (im.message.read, im.message.send)',
+            'api_code' => null,
+            'api_message' => null,
+            'request_id' => null,
+        ];
+
+        if (!$msgApproved || !$oauth->messagingEnabled()) {
+            $msgCap['api_access'] = 'pending_app_approval';
+            $msgCap['api_message'] = 'Business Messaging API (im.message.read, im.message.send) is not enabled in the TikTok Business Developer Portal.';
+        } elseif (!$msgConn || !$msgConn->access_token) {
+            $msgCap['api_access'] = 'authorization_required';
+            $msgCap['api_message'] = 'Business Messaging is enabled, but no TikTok Business Account has authorized messaging.';
+        } elseif (!$hasMsgScopes) {
+            $msgCap['api_access'] = 'permission_missing';
+            $msgCap['api_message'] = 'Connected token is missing im.message.read and/or im.message.send scopes.';
+        } elseif ($runLive) {
+            $probe = $this->probeTikTokEndpoint(
+                'https://business-api.tiktok.com/open_api/v1.3/business/message/conversation/list/',
+                $msgConn->access_token,
+                ['business_id' => $msgConn->account_id, 'limit' => 1]
+            );
+            $msgCap['api_code'] = $probe['code'];
+            $msgCap['api_message'] = $probe['message'];
+            $msgCap['request_id'] = $probe['request_id'];
+            $msgCap['api_access'] = $probe['ok'] ? 'connected' : $this->classifyTikTokProbeStatus($probe);
+        } else {
+            $msgCap['api_access'] = $msgConn->status === 'connected' ? 'connected' : ($msgConn->status ?: 'pending_app_approval');
+        }
+
+        // 3. Comment-to-Lead Inquiry Capture (TikTok Accounts API comment.list)
+        $hasCommentScope = in_array('comment.list', $accScopes, true);
+        $commentCap = [
+            'feature' => 'Comment-to-Lead Inquiry Capture',
+            'api_access' => 'authorization_required',
+            'permission_status' => $accConn
+                ? ($hasCommentScope ? 'Granted (comment.list)' : 'Missing comment.list scope')
+                : 'TikTok Business Account not connected',
+            'account_eligibility' => $accConn ? ('@' . ($accConn->username ?: $accConn->name)) : 'Connect TikTok Business Account',
+            'implementation_status' => 'Implemented (Opt-in Comment Promotion)',
+            'missing_approval' => $accConn ? ($hasCommentScope ? null : 'comment.list') : 'Connect TikTok Business Account',
+            'api_code' => null,
+            'api_message' => null,
+            'request_id' => null,
+        ];
+
+        if ($accConn && $accConn->access_token) {
+            if (!$hasCommentScope) {
+                $commentCap['api_access'] = 'permission_missing';
+                $commentCap['api_message'] = 'Token does not include comment.list scope. Reconnect TikTok Business Account.';
+            } elseif ($runLive) {
+                $probe = $this->probeTikTokEndpoint(
+                    'https://business-api.tiktok.com/open_api/v1.3/business/video/list/',
+                    $accConn->access_token,
+                    ['business_id' => $accConn->account_id, 'max_count' => 1, 'fields' => json_encode(['item_id'])]
+                );
+                $commentCap['api_code'] = $probe['code'];
+                $commentCap['api_message'] = $probe['message'];
+                $commentCap['request_id'] = $probe['request_id'];
+                if ($probe['ok']) {
+                    $videos = (array) ($probe['data']['videos'] ?? $probe['data']['list'] ?? []);
+                    if (empty($videos)) {
+                        $commentCap['api_access'] = 'zero_available_data';
+                        $commentCap['api_message'] = 'comment.list granted, but TikTok returned 0 videos for this account.';
+                    } else {
+                        $vidId = (string) ($videos[0]['item_id'] ?? '');
+                        $cProbe = $this->probeTikTokEndpoint(
+                            'https://business-api.tiktok.com/open_api/v1.3/business/comment/list/',
+                            $accConn->access_token,
+                            ['business_id' => $accConn->account_id, 'video_id' => $vidId, 'max_count' => 1]
+                        );
+                        $commentCap['api_code'] = $cProbe['code'];
+                        $commentCap['api_message'] = $cProbe['message'];
+                        $commentCap['request_id'] = $cProbe['request_id'];
+                        $commentCap['api_access'] = $cProbe['ok'] ? 'connected' : $this->classifyTikTokProbeStatus($cProbe);
+                    }
+                } else {
+                    $commentCap['api_access'] = $this->classifyTikTokProbeStatus($probe);
+                }
+            } else {
+                $commentCap['api_access'] = 'connected';
+                $commentCap['api_message'] = 'comment.list scope granted on @' . ($accConn->username ?: $accConn->name) . '.';
+            }
+        }
+
+        // 4. Organic Profile Inquiries (Non-DM) - No official TikTok API exists
+        $organicCap = [
+            'feature' => 'Organic Profile Inquiries (Non-DM)',
+            'api_access' => 'unavailable',
+            'permission_status' => 'No Official TikTok API Endpoint',
+            'account_eligibility' => 'Not exposed by TikTok Business API',
+            'implementation_status' => 'Captured via DM or Comments when available',
+            'missing_approval' => 'TikTok does not provide a separate profile inquiry API',
+            'api_code' => null,
+            'api_message' => 'TikTok Business API only exposes Lead Forms, Business Messaging DMs (when approved), and Video Comments.',
+            'request_id' => null,
+        ];
+
+        return [$leadCap, $msgCap, $commentCap, $organicCap];
+    }
+
+    private function probeTikTokEndpoint(string $url, #[\SensitiveParameter] string $accessToken, array $query): array
+    {
+        try {
+            $response = \Illuminate\Support\Facades\Http::acceptJson()
+                ->withOptions(['allow_redirects' => false])
+                ->timeout(10)
+                ->withHeaders(['Access-Token' => $accessToken])
+                ->get($url, $query);
+
+            $code = $response->json('code');
+            $requestId = $response->json('request_id') ?: $response->header('x-tt-logid') ?: null;
+
+            return [
+                'ok' => $response->successful() && $code === 0,
+                'http_status' => $response->status(),
+                'code' => $code,
+                'message' => (string) ($response->json('message') ?: ($response->successful() ? 'OK' : 'HTTP ' . $response->status())),
+                'request_id' => $requestId,
+                'data' => (array) ($response->json('data') ?? []),
+            ];
+        } catch (\Throwable $e) {
+            return [
+                'ok' => false,
+                'http_status' => 0,
+                'code' => null,
+                'message' => $e->getMessage(),
+                'request_id' => null,
+                'data' => [],
+            ];
+        }
+    }
+
+    private function classifyTikTokProbeStatus(array $probe): string
+    {
+        $http = (int) ($probe['http_status'] ?? 0);
+        $code = (int) ($probe['code'] ?? 0);
+        $msg = strtolower((string) ($probe['message'] ?? ''));
+
+        if ($http === 401 || in_array($code, [40102, 40105], true)) {
+            return 'token_expired';
+        }
+        if (str_contains($msg, 'advertiser') && (str_contains($msg, 'not grant') || str_contains($msg, 'ineligible') || str_contains($msg, 'business'))) {
+            return 'account_ineligible';
+        }
+        if (str_contains($msg, 'approval') || str_contains($msg, 'whitelist') || str_contains($msg, 'allowlist')) {
+            return 'pending_app_approval';
+        }
+        if ($http === 403 || in_array($code, [40001, 40002, 40301], true) || str_contains($msg, 'scope') || str_contains($msg, 'permission')) {
+            return 'permission_missing';
+        }
+        return 'api_error';
     }
 
     private function buildPayload(int $tenantId, TikTokBusinessOAuth $oauth, ?TikTokAccountsApiService $accountsApi = null): array
