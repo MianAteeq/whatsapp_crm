@@ -1011,7 +1011,9 @@ class TikTokLeadGenService
             'record_count' => count($advertiserIds),
         ];
 
-        $advId = (string) ($advertiserIds[0] ?? $connection->account_id);
+        $advId = (string) (in_array((string) $connection->account_id, array_map('strval', $advertiserIds), true)
+            ? $connection->account_id
+            : ($advertiserIds[0] ?? $connection->account_id));
         $advInfo = $this->fetchAdvertiserInfo($connection->access_token, $advId);
         $region = $this->resolveLeadRegionFromCountry($advInfo['country'] ?? null);
 
