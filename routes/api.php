@@ -381,6 +381,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::put('inbox/sla-policies', [UnifiedInboxController::class, 'saveSlaPolicy'])->middleware('tenant.permission:sla.manage');
     Route::get('inbox/sla-report', [UnifiedInboxController::class, 'slaReport'])->middleware('tenant.permission:sla.view');
     Route::post('inbox/conversations/{channel}/{sourceId}/tasks', [UnifiedInboxController::class, 'createLinkedTask'])->middleware('tenant.permission:tasks.manage');
+    Route::post('inbox/whatsapp/start', [UnifiedInboxController::class, 'startWhatsApp'])->middleware('tenant.permission:messages.send');
 
     /**
      * Send a text message via WhatsApp

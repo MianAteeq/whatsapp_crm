@@ -58,6 +58,11 @@ class WhatsappMessageController extends Controller
         $contact = $conversation->contact;
         if ($contact?->communicationPreference && !$contact->communicationPreference->whatsapp_allowed) return response()->json(['message'=>'This contact has opted out of WhatsApp messages.'],422);
 
+        $recipientPhone = $contact?->phone ?: $conversation->wa_id;
+        if (!$recipientPhone) {
+            return response()->json(['message' => 'Recipient WhatsApp phone number is missing.'], 422);
+        }
+
         // Retrieve WhatsApp settings for authenticated tenant
         $setting = WhatsappSetting::where(
             'tenant_id',
@@ -70,7 +75,7 @@ class WhatsappMessageController extends Controller
                 "https://graph.facebook.com/v19.0/{$setting->phone_number_id}/messages",
                 [
                     'messaging_product' => 'whatsapp',
-                    'to' => $contact->phone,
+                    'to' => $recipientPhone,
                     'type' => 'text',
                     'text' => [
                         'body' => $request->message,
@@ -140,6 +145,10 @@ class WhatsappMessageController extends Controller
 
         // Get contact from conversation
         $contact = $conversation->contact;
+        $recipientPhone = $contact?->phone ?: $conversation->wa_id;
+        if (!$recipientPhone) {
+            return response()->json(['message' => 'Recipient WhatsApp phone number is missing.'], 422);
+        }
 
         // Retrieve WhatsApp settings for authenticated tenant
         $setting = WhatsappSetting::where(
@@ -198,7 +207,7 @@ class WhatsappMessageController extends Controller
         // Build payload for media message
         $payload = [
             'messaging_product' => 'whatsapp',
-            'to' => $contact->phone,
+            'to' => $recipientPhone,
             'type' => $type,
             $type => [
                 'id' => $mediaId,
@@ -518,29 +527,62 @@ class WhatsappMessageController extends Controller
         $cleanPhone = preg_replace('/[^0-9]/', '', (string)$request->phone);
         $wa_id = $response['contacts'][0]['wa_id'] ?? (!empty($cleanPhone) ? $cleanPhone : (string)$request->phone);
 
-        $contact = app(\App\Services\WhatsAppContactResolver::class)->resolve(
-            (int) auth()->user()->tenant_id,
-            (string) $request->phone,
-            (string) $request->phone
-        );
+        $withoutContact = $request->boolean('without_contact');
+        $conversationId = $request->input('conversation_id');
+        $contact = null;
+        $conversation = null;
 
-        /*
-        |--------------------------------------------------------------------------
-        | CONVERSATION
-        |--------------------------------------------------------------------------
-        */
+        if ($conversationId) {
+            $conversation = Conversation::where('tenant_id', auth()->user()->tenant_id)
+                ->find($conversationId);
+            if ($conversation && $conversation->contact_id) {
+                $contact = $conversation->contact;
+            }
+        }
 
-        $conversation = Conversation::firstOrCreate(
-            [
-                'tenant_id'  => auth()->user()->tenant_id,
-                'contact_id' => $contact->id,
-            ],
-            [
-                'wa_id'           => $wa_id,
-                'last_message'    => $messageText,
-                'last_message_at' => now(),
-            ]
-        );
+        if (!$conversation && $withoutContact) {
+            $conversation = Conversation::where('tenant_id', auth()->user()->tenant_id)
+                ->where('wa_id', $wa_id)
+                ->first();
+
+            if (!$conversation) {
+                $conversation = Conversation::create([
+                    'tenant_id'       => auth()->user()->tenant_id,
+                    'contact_id'      => null,
+                    'wa_id'           => $wa_id,
+                    'last_message'    => $messageText,
+                    'last_message_at' => now(),
+                ]);
+            } elseif ($conversation->contact_id) {
+                $contact = $conversation->contact;
+            }
+        }
+
+        if (!$conversation) {
+            $contact = app(\App\Services\WhatsAppContactResolver::class)->resolve(
+                (int) auth()->user()->tenant_id,
+                (string) $request->phone,
+                (string) $request->phone
+            );
+
+            /*
+            |--------------------------------------------------------------------------
+            | CONVERSATION
+            |--------------------------------------------------------------------------
+            */
+
+            $conversation = Conversation::firstOrCreate(
+                [
+                    'tenant_id'  => auth()->user()->tenant_id,
+                    'contact_id' => $contact->id,
+                ],
+                [
+                    'wa_id'           => $wa_id,
+                    'last_message'    => $messageText,
+                    'last_message_at' => now(),
+                ]
+            );
+        }
 
         if (empty($conversation->wa_id) && !empty($wa_id)) {
             $conversation->update(['wa_id' => $wa_id]);
@@ -579,10 +621,10 @@ class WhatsappMessageController extends Controller
         WhatsappMessageLog::create([
             'tenant_id'     => auth()->user()->tenant_id,
             'campaign_id'   => null,
-            'contact_id'    => $contact->id,
+            'contact_id'    => $contact?->id,
             'message_id'    => $response['messages'][0]['id'] ?? null,
             'template_name' => $template->name,
-            'recipient'     => $contact->phone,
+            'recipient'     => $contact?->phone ?: $wa_id,
             'status'        => $isSuccess ? 'sent' : 'failed',
             'sent_at'       => now(),
             'error_message' => $errorMessage,

@@ -87,6 +87,7 @@ class UnifiedInboxController extends Controller
             $row->is_unread = $row->unread_override !== null ? (bool) $row->unread_override : ((int) $row->unread_count > 0);
             $row->is_starred = (bool) $row->is_starred;
             $row->is_following = (bool) $row->is_following;
+            $row->is_auto_reply_active = (bool) $row->is_auto_reply_active;
             $row->identity_status = $row->contact_id ? 'linked' : 'unresolved';
             return $row;
         });
@@ -112,8 +113,9 @@ class UnifiedInboxController extends Controller
             if ($contact) $context = ['contact' => $contact, 'activities' => SalesActivity::where('tenant_id', $tenantId)->where('contact_id', $contact->id)->with('user:id,name')->latest('occurred_at')->limit(10)->get()];
         }
 
-        $conversation->is_starred = $userState->is_starred;
-        $conversation->is_following = $userState->is_following;
+        $conversation->is_starred = (bool) $userState->is_starred;
+        $conversation->is_following = (bool) $userState->is_following;
+        $conversation->is_auto_reply_active = (bool) $conversation->is_auto_reply_active;
         $conversation->is_unread = false;
         $conversation->identity_status = $conversation->contact_id ? 'linked' : 'unresolved';
         $conversation->sla_status = $slaState?->status;
@@ -179,6 +181,45 @@ class UnifiedInboxController extends Controller
         $audit->record($tenantId, 'inbox', 'conversation.updated', $state, $old, $state->fresh()->toArray(), "{$channel}:{$sourceId}");
         $slaState = $sla->reconcile($tenantId, $channel, $sourceId, $state->status);
         return response()->json(['message' => 'Conversation updated.', 'state' => $state->fresh('assignee:id,name,email,avatar'), 'user_state' => $userState->fresh(), 'sla' => $slaState]);
+    }
+
+    public function startWhatsApp(Request $request)
+    {
+        $data = $request->validate([
+            'phone' => 'required|string|max:40',
+        ]);
+        $tenantId = (int) $request->user()->tenant_id;
+        $digits = preg_replace('/[^0-9]/', '', $data['phone']);
+        if (strlen($digits) < 7 || strlen($digits) > 15) {
+            return response()->json(['message' => 'Enter a valid WhatsApp phone number with country code.'], 422);
+        }
+
+        $conversation = Conversation::where('tenant_id', $tenantId)
+            ->where(function ($q) use ($digits) {
+                $q->where('wa_id', $digits)
+                    ->orWhereHas('contact', function ($cq) use ($digits) {
+                        $cq->where('phone', $digits)->orWhere('phone', '+' . $digits);
+                    });
+            })
+            ->latest('id')
+            ->first();
+
+        $created = false;
+        if (!$conversation) {
+            $conversation = Conversation::create([
+                'tenant_id' => $tenantId,
+                'contact_id' => null,
+                'wa_id' => $digits,
+                'last_message_at' => now(),
+            ]);
+            $created = true;
+        }
+
+        return response()->json([
+            'channel' => 'whatsapp',
+            'conversation_id' => $conversation->id,
+            'created' => $created,
+        ]);
     }
 
     public function addNote(Request $request, string $channel, int $sourceId, AuditService $audit)
