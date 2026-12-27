@@ -1006,70 +1006,75 @@ class WhatsappWebhookController extends Controller
 
 
                     // ======================================
-                    // FIND CONTACT
+                    // FIND EXISTING CONVERSATION OR CONTACT
                     // ======================================
 
-                    $contactResolver = app(\App\Services\WhatsAppContactResolver::class);
-                    $contact = $contactResolver->resolve(
-                        (int) $setting->tenant_id,
-                        (string) $waId,
-                        $profileName
-                    );
+                    $cleanWaDigits = preg_replace('/\D+/', '', (string) $waId);
+                    $existingConversation = Conversation::where('tenant_id', $setting->tenant_id)
+                        ->where(function ($q) use ($waId, $cleanWaDigits) {
+                            $q->where('wa_id', (string) $waId);
+                            if ($cleanWaDigits !== '' && $cleanWaDigits !== (string) $waId) {
+                                $q->orWhere('wa_id', $cleanWaDigits);
+                            }
+                        })
+                        ->orderByRaw('contact_id IS NULL ASC')
+                        ->first();
 
+                    $contact = null;
 
+                    if ($existingConversation) {
+                        $conversation = $existingConversation;
+                        $contact = $conversation->contact_id ? $conversation->contact : null;
 
-                    // ======================================
-                    // UPDATE NAME
-                    // ======================================
+                        if (
+                            $contact
+                            && $profileName
+                            && $contact->name !== $profileName
+                            && app(\App\Services\WhatsAppContactResolver::class)->hasPlaceholderName($contact, (string) $waId)
+                        ) {
+                            $contact->update([
+                                'name' => $profileName
+                            ]);
+                        }
+                    } else {
+                        $contactResolver = app(\App\Services\WhatsAppContactResolver::class);
+                        $contact = $contactResolver->resolve(
+                            (int) $setting->tenant_id,
+                            (string) $waId,
+                            $profileName
+                        );
 
-                    if (
+                        // ======================================
+                        // UPDATE NAME
+                        // ======================================
 
-                        $profileName
+                        if (
+                            $profileName
+                            && $contact->name !== $profileName
+                            && $contactResolver->hasPlaceholderName($contact, (string) $waId)
+                        ) {
+                            $contact->update([
+                                'name' => $profileName
+                            ]);
+                        }
 
-                        &&
+                        // ======================================
+                        // CONVERSATION
+                        // ======================================
 
-                        $contact->name !== $profileName
-                        &&
-                        $contactResolver->hasPlaceholderName($contact, (string) $waId)
-
-                    ) {
-
-                        $contact->update([
-
-                            'name' => $profileName
-
-                        ]);
+                        $conversation = Conversation::firstOrCreate(
+                            [
+                                'tenant_id' => $setting->tenant_id,
+                                'contact_id' => $contact->id
+                            ],
+                            [
+                                'wa_id' => !empty($waId) ? $waId : $contact->phone,
+                                'last_message' => '',
+                                'last_message_at' => now(),
+                                'unread_count' => 0
+                            ]
+                        );
                     }
-
-
-
-                    // ======================================
-                    // CONVERSATION
-                    // ======================================
-
-                    $conversation = Conversation::firstOrCreate(
-
-                        [
-
-                            'tenant_id' => $setting->tenant_id,
-
-                            'contact_id' => $contact->id
-
-                        ],
-
-                        [
-
-                            'wa_id' => !empty($waId) ? $waId : $contact->phone,
-
-                            'last_message' => '',
-
-                            'last_message_at' => now(),
-
-                            'unread_count' => 0
-
-                        ]
-
-                    );
 
 
 
@@ -1179,7 +1184,7 @@ class WhatsappWebhookController extends Controller
                                         "https://graph.facebook.com/v19.0/{$setting->phone_number_id}/messages",
                                         [
                                             'messaging_product' => 'whatsapp',
-                                            'to' => $contact->phone,
+                                            'to' => $contact?->phone ?: $conversation->wa_id ?: (string) $waId,
                                             'type' => 'text',
                                             'text' => [
                                                 'body' => $replyText,
