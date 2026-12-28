@@ -45,8 +45,28 @@ class PublicBuilderController extends Controller
             ], 404);
         }
 
-        // Only increment view count for real published visits
-        if ($page->status === BuilderPage::STATUS_PUBLISHED) {
+        // Also resolve any standalone forms referenced via sections[*].content.form_id
+        $sectionFormIds = collect($page->sections ?? [])
+            ->filter(fn($sec) => ($sec['type'] ?? '') === 'contact_form' && !empty($sec['content']['form_id']))
+            ->pluck('content.form_id')
+            ->map(fn($id) => (int) $id)
+            ->unique()
+            ->values();
+
+        $formsCollection = $page->forms ?? collect();
+        if ($sectionFormIds->isNotEmpty()) {
+            $missingIds = $sectionFormIds->diff($formsCollection->pluck('id'));
+            if ($missingIds->isNotEmpty()) {
+                $extraQuery = BuilderForm::forTenant($page->tenant_id)->whereIn('id', $missingIds);
+                if (!$isPreview && !$user) {
+                    $extraQuery->where('status', BuilderForm::STATUS_PUBLISHED);
+                }
+                $formsCollection = $formsCollection->merge($extraQuery->get());
+            }
+        }
+
+        // Only increment view count for real published visits (never in preview or test mode)
+        if ($page->status === BuilderPage::STATUS_PUBLISHED && !$isPreview && !$request->boolean('test')) {
             $page->increment('view_count');
         }
 
@@ -54,6 +74,7 @@ class PublicBuilderController extends Controller
             'success' => true,
             'data' => [
                 'id' => $page->id,
+                'tenant_id' => $page->tenant_id,
                 'title' => $page->title,
                 'slug' => $page->slug,
                 'description' => $page->description,
@@ -63,7 +84,7 @@ class PublicBuilderController extends Controller
                 'sections' => $page->sections,
                 'seo_settings' => $page->seo_settings,
                 'published_at' => $page->published_at,
-                'forms' => $page->forms,
+                'forms' => $formsCollection->values(),
             ],
         ]);
     }
@@ -91,7 +112,7 @@ class PublicBuilderController extends Controller
             ], 404);
         }
 
-        if ($form->status === BuilderForm::STATUS_PUBLISHED) {
+        if ($form->status === BuilderForm::STATUS_PUBLISHED && !$isPreview && !$request->boolean('test')) {
             $form->increment('view_count');
         }
 
@@ -99,6 +120,7 @@ class PublicBuilderController extends Controller
             'success' => true,
             'data' => [
                 'id' => $form->id,
+                'tenant_id' => $form->tenant_id,
                 'title' => $form->title,
                 'slug' => $form->slug,
                 'form_type' => $form->form_type,
@@ -129,6 +151,8 @@ class PublicBuilderController extends Controller
         ];
         $utmParams = array_filter($utmParams);
 
+        $isTest = $request->boolean('_is_test') || $request->boolean('test');
+
         try {
             $result = $this->submissionService->processPublicSubmission(
                 $slug,
@@ -137,7 +161,8 @@ class PublicBuilderController extends Controller
                 $ipAddress,
                 $userAgent,
                 $referer,
-                $utmParams
+                $utmParams,
+                $isTest
             );
 
             return response()->json([

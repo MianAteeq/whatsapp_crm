@@ -31,22 +31,30 @@ class CrmLeadSyncService
                 // 1. Extract contact fields from submissionData using field mappings or heuristics
                 $mappedContact = $this->extractContactFields($submissionData, $fieldMappings);
 
+                $email = !empty($mappedContact['email']) ? trim((string) $mappedContact['email']) : null;
+                $hasValidEmail = $email && filter_var($email, FILTER_VALIDATE_EMAIL) !== false;
+                $normalizedPhone = $this->normalizePhone($mappedContact['phone'] ?? null);
+                $hasValidPhone = !empty($normalizedPhone) && strlen($normalizedPhone) >= 7;
+
+                // Never create a CRM contact without a valid phone or email
+                if (!$hasValidEmail && !$hasValidPhone) {
+                    Log::info("[CrmLeadSync] Skipping CRM contact creation for form {$form->id}: no valid phone or email provided.");
+                    return null;
+                }
+
                 // Ensure a name exists
                 if (empty($mappedContact['name'])) {
                     if (!empty($mappedContact['first_name']) || !empty($mappedContact['last_name'])) {
                         $mappedContact['name'] = trim(($mappedContact['first_name'] ?? '') . ' ' . ($mappedContact['last_name'] ?? ''));
-                    } elseif (!empty($mappedContact['email'])) {
-                        $mappedContact['name'] = explode('@', $mappedContact['email'])[0];
-                    } elseif (!empty($mappedContact['phone'])) {
-                        $mappedContact['name'] = 'Lead ' . substr($mappedContact['phone'], -4);
-                    } else {
-                        $mappedContact['name'] = 'Web Form Lead #' . rand(1000, 9999);
+                    } elseif ($hasValidEmail) {
+                        $mappedContact['name'] = explode('@', $email)[0];
+                    } elseif ($hasValidPhone) {
+                        $mappedContact['name'] = 'Lead ' . substr($normalizedPhone, -4);
                     }
                 }
 
-                // Phone is a required field in the contacts table schema
                 if (empty($mappedContact['phone'])) {
-                    $mappedContact['phone'] = 'N/A';
+                    $mappedContact['phone'] = '';
                 }
 
                 // 2. Duplicate Detection (by email or phone)
@@ -80,13 +88,14 @@ class CrmLeadSyncService
                     'name' => $mappedContact['name'],
                     'first_name' => $mappedContact['first_name'] ?? null,
                     'last_name' => $mappedContact['last_name'] ?? null,
-                    'email' => $mappedContact['email'] ?? null,
-                    'email_normalized' => !empty($mappedContact['email']) ? strtolower(trim($mappedContact['email'])) : null,
+                    'email' => $hasValidEmail ? $email : null,
+                    'email_normalized' => $hasValidEmail ? strtolower($email) : null,
                     'phone' => $mappedContact['phone'],
-                    'phone_normalized' => $this->normalizePhone($mappedContact['phone']),
+                    'phone_normalized' => $normalizedPhone,
                     'company' => $mappedContact['company'] ?? null,
                     'job_title' => $mappedContact['job_title'] ?? null,
                     'address' => $mappedContact['address'] ?? null,
+                    'assigned_to' => $mapping['assigned_user_id'] ?? null,
                     'contact_type' => 'Lead',
                     'status' => 'active',
                     'source' => 'Page & Form Builder: ' . ($form->title ?: 'Form'),
@@ -140,9 +149,25 @@ class CrmLeadSyncService
     }
 
     /**
+     * Check whether submission data contains a valid email or phone number
+     */
+    public function hasValidContactInfo(BuilderForm $form, array $submissionData): bool
+    {
+        $fieldMappings = $form->crm_mapping['field_mappings'] ?? [];
+        $mapped = $this->extractContactFields($submissionData, $fieldMappings);
+
+        $email = !empty($mapped['email']) ? trim((string) $mapped['email']) : null;
+        $hasValidEmail = $email && filter_var($email, FILTER_VALIDATE_EMAIL) !== false;
+        $normalizedPhone = $this->normalizePhone($mapped['phone'] ?? null);
+        $hasValidPhone = !empty($normalizedPhone) && strlen($normalizedPhone) >= 7;
+
+        return $hasValidEmail || $hasValidPhone;
+    }
+
+    /**
      * Extract and normalize fields mapped to Contact model columns
      */
-    protected function extractContactFields(array $data, array $mappings): array
+    public function extractContactFields(array $data, array $mappings): array
     {
         $contact = [];
 

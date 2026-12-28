@@ -84,8 +84,11 @@ class PageBuilderService
         }
 
         if (isset($data['status'])) {
-            if ($data['status'] === BuilderPage::STATUS_PUBLISHED && $page->status !== BuilderPage::STATUS_PUBLISHED) {
-                $data['published_at'] = now();
+            if ($data['status'] === BuilderPage::STATUS_PUBLISHED) {
+                $this->assertConnectedFormsPublished($tenantId, $data['sections'] ?? $page->sections ?? []);
+                if ($page->status !== BuilderPage::STATUS_PUBLISHED) {
+                    $data['published_at'] = now();
+                }
             } elseif ($data['status'] === BuilderPage::STATUS_DRAFT) {
                 $data['published_at'] = null;
             }
@@ -107,12 +110,39 @@ class PageBuilderService
             ? BuilderPage::STATUS_DRAFT 
             : BuilderPage::STATUS_PUBLISHED;
 
+        if ($newStatus === BuilderPage::STATUS_PUBLISHED) {
+            $this->assertConnectedFormsPublished($tenantId, $page->sections ?? []);
+        }
+
         $page->update([
             'status' => $newStatus,
             'published_at' => $newStatus === BuilderPage::STATUS_PUBLISHED ? now() : null,
         ]);
 
         return $page;
+    }
+
+    /**
+     * Ensure every visible contact_form section references an existing, published form in the same workspace
+     */
+    protected function assertConnectedFormsPublished(int $tenantId, array $sections): void
+    {
+        foreach ($sections as $section) {
+            if (($section['type'] ?? '') !== 'contact_form' || empty($section['visible'])) {
+                continue;
+            }
+            $formId = $section['content']['form_id'] ?? null;
+            if (empty($formId)) {
+                throw new Exception('Please connect a published CRM form to every visible form section before publishing this page.');
+            }
+            $form = BuilderForm::forTenant($tenantId)->find((int) $formId);
+            if (!$form) {
+                throw new Exception("Connected CRM form (ID: {$formId}) was not found in this workspace.");
+            }
+            if ($form->status !== BuilderForm::STATUS_PUBLISHED) {
+                throw new Exception("Connected CRM form \"{$form->title}\" is currently {$form->status}. Publish the form before publishing this page.");
+            }
+        }
     }
 
     /**

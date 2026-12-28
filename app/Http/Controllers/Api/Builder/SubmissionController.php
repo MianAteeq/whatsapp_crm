@@ -20,7 +20,7 @@ class SubmissionController extends Controller
     public function index(Request $request): JsonResponse
     {
         $tenantId = (int) $request->user()->tenant_id;
-        $filters = $request->only(['form_id', 'page_id', 'status', 'search', 'date_from', 'date_to']);
+        $filters = $request->only(['form_id', 'page_id', 'status', 'search', 'date_from', 'date_to', 'test_mode', 'submission_type']);
 
         $submissions = $this->submissionService->getSubmissions($tenantId, $filters);
 
