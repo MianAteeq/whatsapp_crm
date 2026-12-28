@@ -6,7 +6,7 @@ use App\Models\Contact;
 use App\Modules\Ecommerce\Models\EcommerceCustomer;
 use App\Modules\Ecommerce\Models\EcommerceIntegration;
 use App\Modules\Ecommerce\Models\EcommerceSyncLog;
-use App\Services\PhoneNormalizationService;
+use App\Services\Scraper\PhoneNormalizationService;
 use App\Services\Workflow\WorkflowTriggerManager;
 use Throwable;
 
