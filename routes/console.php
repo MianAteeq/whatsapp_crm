@@ -14,3 +14,4 @@ Schedule::command('email:process-scheduled')->everyMinute();
 Schedule::command('inbox:reconcile-sla')->everyMinute()->withoutOverlapping();
 Schedule::command('tiktok:sync-leads')->everyFifteenMinutes()->withoutOverlapping();
 Schedule::command('tiktok:sync-metrics')->everyFifteenMinutes()->withoutOverlapping();
+Schedule::command('ecommerce:sync-incremental')->everyFifteenMinutes()->withoutOverlapping();

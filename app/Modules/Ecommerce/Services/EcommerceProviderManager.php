@@ -1,0 +1,50 @@
+<?php
+
+namespace App\Modules\Ecommerce\Services;
+
+use App\Modules\Ecommerce\Contracts\EcommerceProviderInterface;
+use App\Modules\Ecommerce\Providers\SallaProvider;
+use App\Modules\Ecommerce\Providers\ZidProvider;
+use InvalidArgumentException;
+
+class EcommerceProviderManager
+{
+    /** @var array<string, EcommerceProviderInterface> */
+    protected array $providers = [];
+
+    public function __construct(
+        SallaProvider $salla,
+        ZidProvider $zid
+    ) {
+        $this->providers[$salla->getProviderKey()] = $salla;
+        $this->providers[$zid->getProviderKey()] = $zid;
+    }
+
+    public function driver(string $provider): EcommerceProviderInterface
+    {
+        $key = strtolower(trim($provider));
+        if (!isset($this->providers[$key])) {
+            throw new InvalidArgumentException("Unsupported e-commerce provider [{$provider}].");
+        }
+
+        return $this->providers[$key];
+    }
+
+    public function marketplace(): array
+    {
+        return [
+            [
+                'key' => 'salla',
+                'name' => 'Salla',
+                'description' => 'Connect your Salla store to sync customers, orders, payments, and abandoned carts with WhatsApp automation.',
+                'capabilities' => $this->driver('salla')->getCapabilities(),
+            ],
+            [
+                'key' => 'zid',
+                'name' => 'Zid',
+                'description' => 'Zid e-commerce integration for Saudi retail stores.',
+                'capabilities' => $this->driver('zid')->getCapabilities(),
+            ],
+        ];
+    }
+}

@@ -62,7 +62,12 @@ class AutomationServiceProvider extends ServiceProvider
                 'template_read', 'template_failed', 'customer_replied', 'appointment_created', 
                 'appointment_updated', 'opportunity_created', 'opportunity_stage_changed', 
                 'tag_added', 'tag_removed', 'tag_changed', 'review_received', 'incoming_webhook', 
-                'stale_opportunity', 'staff_reply', 'tracked_link_clicked'
+                'stale_opportunity', 'staff_reply', 'tracked_link_clicked',
+                'ecommerce.order.created', 'ecommerce.order.updated', 'ecommerce.order.paid',
+                'ecommerce.order.cancelled', 'ecommerce.order.fulfilled',
+                'ecommerce.payment.pending', 'ecommerce.payment.completed', 'ecommerce.payment.refunded',
+                'ecommerce.cart.abandoned', 'ecommerce.cart.recovered',
+                'ecommerce.customer.created', 'ecommerce.customer.updated',
             ] as $type) {
                 $registry->register($type, EventTrigger::class);
             }

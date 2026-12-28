@@ -106,4 +106,15 @@ return [
         'webhook_verify_token' => env('FACEBOOK_WEBHOOK_VERIFY_TOKEN', env('WHATSAPP_WEBHOOK_VERIFY_TOKEN', 'crm-throbtech-verify-token')),
     ],
 
+    'salla' => [
+        'client_id' => env('SALLA_CLIENT_ID'),
+        'client_secret' => env('SALLA_CLIENT_SECRET'),
+        'redirect_uri' => env('SALLA_REDIRECT_URI'),
+        'webhook_secret' => env('SALLA_WEBHOOK_SECRET'),
+        'accounts_url' => env('SALLA_ACCOUNTS_URL', 'https://accounts.salla.sa'),
+        'api_base_url' => env('SALLA_API_BASE_URL', 'https://api.salla.dev/admin/v2'),
+        'scopes' => env('SALLA_OAUTH_SCOPES', 'offline_access'),
+        'frontend_url' => env('FRONTEND_URL', 'http://localhost:3000'),
+    ],
+
 ];
