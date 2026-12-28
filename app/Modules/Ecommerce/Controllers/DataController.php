@@ -159,11 +159,22 @@ class DataController extends Controller
         $integration = EcommerceIntegration::forTenant($tenantId)->findOrFail($integrationId);
         $entity = (string) $request->input('entity_type', 'all');
 
-        SyncEcommerceIntegrationJob::dispatch($integration->id, $entity, 'manual');
+        SyncEcommerceIntegrationJob::dispatchSync($integration->id, $entity, 'manual');
+
+        $latestLogs = EcommerceSyncLog::forTenant($tenantId)
+            ->where('integration_id', $integration->id)
+            ->latest('id')
+            ->limit(4)
+            ->get();
+
+        $failed = $latestLogs->firstWhere('status', EcommerceSyncLog::STATUS_FAILED);
 
         return response()->json([
-            'success' => true,
-            'message' => 'Synchronization queued.',
+            'success' => $failed === null,
+            'message' => $failed
+                ? 'Sync completed with errors: ' . ($failed->error_message ?: 'Check Sync History.')
+                : 'Synchronization completed.',
+            'data' => $latestLogs,
         ]);
     }
 
