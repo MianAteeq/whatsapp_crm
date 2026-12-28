@@ -8,53 +8,61 @@ use App\Modules\Ecommerce\Controllers\OAuthController;
 use App\Modules\Ecommerce\Webhooks\SallaWebhookController;
 use Illuminate\Support\Facades\Route;
 
+$registerEcommerceRoutes = function (string $prefix) {
+    Route::prefix($prefix)->middleware('api')->group(function () {
+        // Public OAuth Callback
+        Route::get('/oauth/{provider}/callback', [OAuthController::class, 'callback']);
+
+        // Authenticated Tenant Routes
+        Route::middleware('auth:sanctum')->group(function () {
+            Route::get('/overview', [IntegrationController::class, 'overview']);
+            Route::get('/marketplace', [IntegrationController::class, 'marketplace']);
+            Route::get('/integrations', [IntegrationController::class, 'index']);
+
+            Route::get('/addon', [AddonController::class, 'status']);
+            Route::post('/addon/activate', [AddonController::class, 'activate'])
+                ->middleware('tenant.permission:settings.manage');
+            Route::post('/addon/deactivate', [AddonController::class, 'deactivate'])
+                ->middleware('tenant.permission:settings.manage');
+
+            Route::post('/oauth/{provider}/connect', [OAuthController::class, 'connect'])
+                ->middleware('tenant.permission:settings.manage');
+            Route::put('/integrations/{id}/settings', [IntegrationController::class, 'updateSettings'])
+                ->middleware('tenant.permission:settings.manage');
+            Route::post('/integrations/{id}/webhooks/register', [IntegrationController::class, 'registerWebhooks'])
+                ->middleware('tenant.permission:settings.manage');
+            Route::delete('/integrations/{id}', [IntegrationController::class, 'disconnect'])
+                ->middleware('tenant.permission:settings.manage');
+
+            Route::get('/customers', [DataController::class, 'customers']);
+            Route::get('/customers/{id}', [DataController::class, 'customerShow']);
+            Route::get('/orders', [DataController::class, 'orders']);
+            Route::get('/orders/{id}', [DataController::class, 'orderShow']);
+            Route::get('/payments', [DataController::class, 'payments']);
+            Route::get('/abandoned-carts', [DataController::class, 'abandonedCarts']);
+            Route::post('/abandoned-carts/{id}/recover', [DataController::class, 'triggerCartRecovery'])
+                ->middleware('tenant.permission:messages.send');
+
+            Route::post('/integrations/{integrationId}/sync', [DataController::class, 'triggerSync'])
+                ->middleware('tenant.permission:settings.manage');
+            Route::get('/sync-logs', [DataController::class, 'syncLogs']);
+            Route::get('/webhook-logs', [DataController::class, 'webhookLogs']);
+            Route::post('/webhook-logs/{id}/retry', [DataController::class, 'retryWebhook'])
+                ->middleware('tenant.permission:settings.manage');
+        });
+    });
+};
+
 // Public Salla Webhook (verified via X-Salla-Signature HMAC-SHA256)
 Route::post('/api/webhooks/ecommerce/salla', [SallaWebhookController::class, 'handle'])
-    ->middleware('throttle:120,1');
+    ->middleware(['api', 'throttle:120,1']);
 
-// Public OAuth Callback
-Route::get('/api/v1/ecommerce/oauth/{provider}/callback', [OAuthController::class, 'callback']);
-
-// Authenticated Tenant Routes
-Route::middleware('auth:sanctum')->prefix('api/v1/ecommerce')->group(function () {
-    Route::get('/overview', [IntegrationController::class, 'overview']);
-    Route::get('/marketplace', [IntegrationController::class, 'marketplace']);
-    Route::get('/integrations', [IntegrationController::class, 'index']);
-
-    Route::get('/addon', [AddonController::class, 'status']);
-    Route::post('/addon/activate', [AddonController::class, 'activate'])
-        ->middleware('tenant.permission:settings.manage');
-    Route::post('/addon/deactivate', [AddonController::class, 'deactivate'])
-        ->middleware('tenant.permission:settings.manage');
-
-    Route::post('/oauth/{provider}/connect', [OAuthController::class, 'connect'])
-        ->middleware('tenant.permission:settings.manage');
-    Route::put('/integrations/{id}/settings', [IntegrationController::class, 'updateSettings'])
-        ->middleware('tenant.permission:settings.manage');
-    Route::post('/integrations/{id}/webhooks/register', [IntegrationController::class, 'registerWebhooks'])
-        ->middleware('tenant.permission:settings.manage');
-    Route::delete('/integrations/{id}', [IntegrationController::class, 'disconnect'])
-        ->middleware('tenant.permission:settings.manage');
-
-    Route::get('/customers', [DataController::class, 'customers']);
-    Route::get('/customers/{id}', [DataController::class, 'customerShow']);
-    Route::get('/orders', [DataController::class, 'orders']);
-    Route::get('/orders/{id}', [DataController::class, 'orderShow']);
-    Route::get('/payments', [DataController::class, 'payments']);
-    Route::get('/abandoned-carts', [DataController::class, 'abandonedCarts']);
-    Route::post('/abandoned-carts/{id}/recover', [DataController::class, 'triggerCartRecovery'])
-        ->middleware('tenant.permission:messages.send');
-
-    Route::post('/integrations/{integrationId}/sync', [DataController::class, 'triggerSync'])
-        ->middleware('tenant.permission:settings.manage');
-    Route::get('/sync-logs', [DataController::class, 'syncLogs']);
-    Route::get('/webhook-logs', [DataController::class, 'webhookLogs']);
-    Route::post('/webhook-logs/{id}/retry', [DataController::class, 'retryWebhook'])
-        ->middleware('tenant.permission:settings.manage');
-});
+// Support both /api/ecommerce/* (used by frontend apiClient) and /api/v1/ecommerce/*
+$registerEcommerceRoutes('api/ecommerce');
+$registerEcommerceRoutes('api/v1/ecommerce');
 
 // Superadmin E-commerce Management Routes
-Route::middleware(['auth:sanctum', 'superadmin'])->prefix('api/admin/ecommerce')->group(function () {
+Route::middleware(['api', 'auth:sanctum', 'superadmin'])->prefix('api/admin/ecommerce')->group(function () {
     Route::get('/overview', [AdminEcommerceController::class, 'overview']);
     Route::get('/integrations', [AdminEcommerceController::class, 'integrations']);
     Route::get('/sync-logs', [AdminEcommerceController::class, 'syncLogs']);
