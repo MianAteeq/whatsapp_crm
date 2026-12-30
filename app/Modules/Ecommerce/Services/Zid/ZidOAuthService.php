@@ -20,6 +20,12 @@ class ZidOAuthService
     {
         $this->entitlements->assertCanConnectStore($tenantId, 'zid');
 
+        $clientId = (string) config('services.zid.client_id');
+        $redirectUri = (string) config('services.zid.redirect_uri');
+        if ($clientId === '' || $redirectUri === '') {
+            throw new RuntimeException('Zid OAuth is not configured. Set ZID_CLIENT_ID and ZID_REDIRECT_URI in .env.');
+        }
+
         $state = Str::random(48);
         $digest = hash('sha256', $state);
 

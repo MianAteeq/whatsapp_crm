@@ -19,7 +19,7 @@ ZID_REDIRECT_URI=https://crm.throbtech.com/api/v1/ecommerce/oauth/zid/callback
 
 ## 2. Zid Partner Dashboard Setup
 
-1. Log in to the **Zid Partner Dashboard** (`partner.zid.sa`) and open your application.
+1. Log in to the **Zid Partners Dashboard** (`https://partners.zid.sa`) and go to **Apps → All Apps → Create application**.
 2. Set the **Redirect URL** to match `ZID_REDIRECT_URI` exactly:
    `https://crm.throbtech.com/api/v1/ecommerce/oauth/zid/callback`
 3. Copy the **Client ID** and **Client Secret** into `ZID_CLIENT_ID` and `ZID_CLIENT_SECRET`.
