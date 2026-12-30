@@ -10,7 +10,13 @@ class ZidCartService
 
     public function list(EcommerceIntegration $integration, array $params = []): array
     {
-        $query = array_merge(['with_products' => 1], $params);
+        $pageSize = (int) ($params['page_size'] ?? $params['per_page'] ?? 50);
+        unset($params['per_page']);
+        $query = array_merge([
+            'with_products' => 1,
+            'page' => (int) ($params['page'] ?? 1),
+            'page_size' => min(max($pageSize, 1), 100),
+        ], $params);
         $response = $this->client->request($integration, 'GET', '/v1/managers/store/abandoned-carts', $query);
         $rows = $response['carts'] ?? $response['abandoned_carts'] ?? $response['data'] ?? [];
         $pagination = $response['pagination'] ?? [];
