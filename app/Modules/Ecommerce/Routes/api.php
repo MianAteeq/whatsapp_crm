@@ -11,7 +11,8 @@ use Illuminate\Support\Facades\Route;
 
 $registerEcommerceRoutes = function (string $prefix) {
     Route::prefix($prefix)->middleware('api')->group(function () {
-        // Public OAuth Callback
+        // Public OAuth Install & Callback
+        Route::get('/oauth/{provider}/install', [OAuthController::class, 'install']);
         Route::get('/oauth/{provider}/callback', [OAuthController::class, 'callback']);
 
         // Authenticated Tenant Routes

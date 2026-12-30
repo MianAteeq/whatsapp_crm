@@ -21,6 +21,26 @@ class OAuthController extends Controller
         protected ZidSyncService $zidSync
     ) {}
 
+    /**
+     * Public App Market installation entry point (e.g. Zid Redirection / Installation URL).
+     * Immediately sends the merchant on to the provider's OAuth authorization page.
+     */
+    public function install(Request $request, string $provider): RedirectResponse
+    {
+        $key = strtolower($provider);
+        $frontendUrl = rtrim((string) config("services.{$key}.frontend_url", config('services.salla.frontend_url', 'https://crm.throbtech.com')), '/');
+
+        if ($key === 'zid') {
+            try {
+                return redirect()->away($this->zidOAuth->createMarketplaceInstallUrl());
+            } catch (Throwable $e) {
+                return redirect("{$frontendUrl}/integrations/ecommerce/stores?error=" . urlencode($e->getMessage()));
+            }
+        }
+
+        return redirect("{$frontendUrl}/integrations/ecommerce/stores");
+    }
+
     public function connect(Request $request, string $provider): JsonResponse
     {
         $key = strtolower($provider);
@@ -93,7 +113,12 @@ class OAuthController extends Controller
 
             return redirect("{$frontendUrl}/integrations/ecommerce/stores?connected=1&provider={$key}&store_id=" . urlencode((string) $integration->id));
         } catch (Throwable $e) {
-            return redirect("{$frontendUrl}/integrations/ecommerce/stores?error=" . urlencode($e->getMessage()));
+            $msg = $e->getMessage();
+            if (str_starts_with($msg, 'PENDING_ZID_INSTALL:')) {
+                $installToken = substr($msg, strlen('PENDING_ZID_INSTALL:'));
+                return redirect("{$frontendUrl}/integrations/ecommerce/stores?connected=1&provider=zid&zid_install=" . urlencode($installToken));
+            }
+            return redirect("{$frontendUrl}/integrations/ecommerce/stores?error=" . urlencode($msg));
         }
     }
 }

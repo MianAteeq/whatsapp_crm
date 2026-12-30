@@ -37,8 +37,39 @@ class ZidOAuthService
 
         $oauthUrl = rtrim((string) config('services.zid.oauth_url', 'https://oauth.zid.sa'), '/');
         $query = http_build_query([
-            'client_id' => config('services.zid.client_id'),
-            'redirect_uri' => config('services.zid.redirect_uri'),
+            'client_id' => $clientId,
+            'redirect_uri' => $redirectUri,
+            'response_type' => 'code',
+            'state' => $state,
+        ]);
+
+        return "{$oauthUrl}/oauth/authorize?{$query}";
+    }
+
+    /**
+     * Public Installation URL entry point for Zid App Market / App Review.
+     * Redirects the merchant straight to Zid's OAuth authorization page.
+     */
+    public function createMarketplaceInstallUrl(): string
+    {
+        $clientId = (string) config('services.zid.client_id');
+        $redirectUri = (string) config('services.zid.redirect_uri');
+        if ($clientId === '' || $redirectUri === '') {
+            throw new RuntimeException('Zid OAuth is not configured. Set ZID_CLIENT_ID and ZID_REDIRECT_URI in .env.');
+        }
+
+        $state = Str::random(48);
+        $digest = hash('sha256', $state);
+
+        Cache::put("zid_oauth_state:{$digest}", [
+            'source' => 'zid_marketplace',
+            'provider' => 'zid',
+        ], now()->addMinutes(15));
+
+        $oauthUrl = rtrim((string) config('services.zid.oauth_url', 'https://oauth.zid.sa'), '/');
+        $query = http_build_query([
+            'client_id' => $clientId,
+            'redirect_uri' => $redirectUri,
             'response_type' => 'code',
             'state' => $state,
         ]);
@@ -74,11 +105,11 @@ class ZidOAuthService
         $digest = hash('sha256', $state);
         $context = Cache::pull("zid_oauth_state:{$digest}");
 
-        if (!$context || empty($context['tenant_id'])) {
+        if (!$context || (empty($context['tenant_id']) && ($context['source'] ?? '') !== 'zid_marketplace')) {
             throw new RuntimeException('Invalid or expired Zid OAuth state.');
         }
 
-        $tenantId = (int) $context['tenant_id'];
+        $tenantId = (int) ($context['tenant_id'] ?? 0);
         $tokenData = $this->exchangeCode($code);
 
         $accessToken = (string) ($tokenData['access_token'] ?? '');
@@ -93,7 +124,7 @@ class ZidOAuthService
             : [];
 
         $temp = new EcommerceIntegration([
-            'tenant_id' => $tenantId,
+            'tenant_id' => $tenantId ?: null,
             'provider' => 'zid',
             'access_token' => $accessToken,
             'authorization_token' => $authorizationToken,
@@ -113,6 +144,44 @@ class ZidOAuthService
         $storeName = (string) ($store['title'] ?? $store['name'] ?? 'Zid Store');
         $storeDomain = (string) ($store['url'] ?? $store['domain'] ?? '');
         $currency = (string) ($store['currency']['code'] ?? $store['currency'] ?? 'SAR');
+
+        if ($tenantId === 0) {
+            $existingByStore = EcommerceIntegration::withTrashed()
+                ->where('provider', 'zid')
+                ->where('store_id', $storeId)
+                ->first();
+
+            if ($existingByStore) {
+                $existingByStore->update([
+                    'store_name' => $storeName,
+                    'store_domain' => $storeDomain,
+                    'access_token' => $accessToken,
+                    'authorization_token' => $authorizationToken,
+                    'refresh_token' => $tokenData['refresh_token'] ?? null,
+                    'token_expires_at' => now()->addSeconds($expiresIn),
+                    'scopes' => $scopes,
+                    'connection_status' => EcommerceIntegration::STATUS_CONNECTED,
+                    'deleted_at' => null,
+                ]);
+
+                return $existingByStore->fresh();
+            }
+
+            $installToken = Str::random(48);
+            Cache::put("zid_pending_install:{$installToken}", [
+                'store_id' => $storeId,
+                'store_name' => $storeName,
+                'store_domain' => $storeDomain,
+                'currency' => $currency,
+                'access_token' => $accessToken,
+                'authorization_token' => $authorizationToken,
+                'refresh_token' => $tokenData['refresh_token'] ?? null,
+                'token_expires_at' => now()->addSeconds($expiresIn)->toIso8601String(),
+                'scopes' => $scopes,
+            ], now()->addMinutes(15));
+
+            throw new RuntimeException("PENDING_ZID_INSTALL:{$installToken}");
+        }
 
         $existing = EcommerceIntegration::withTrashed()
             ->where('tenant_id', $tenantId)
