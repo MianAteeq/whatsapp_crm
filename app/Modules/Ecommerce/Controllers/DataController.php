@@ -8,9 +8,11 @@ use App\Modules\Ecommerce\Jobs\ProcessEcommerceWebhookJob;
 use App\Modules\Ecommerce\Jobs\SyncEcommerceIntegrationJob;
 use App\Modules\Ecommerce\Models\EcommerceAbandonedCart;
 use App\Modules\Ecommerce\Models\EcommerceCustomer;
+use App\Modules\Ecommerce\Models\EcommerceFulfillment;
 use App\Modules\Ecommerce\Models\EcommerceIntegration;
 use App\Modules\Ecommerce\Models\EcommerceOrder;
 use App\Modules\Ecommerce\Models\EcommercePayment;
+use App\Modules\Ecommerce\Models\EcommerceProduct;
 use App\Modules\Ecommerce\Models\EcommerceSyncLog;
 use App\Modules\Ecommerce\Models\EcommerceWebhookLog;
 use App\Modules\Ecommerce\Services\AddonEntitlementService;
@@ -149,6 +151,67 @@ class DataController extends Controller
         return response()->json([
             'success' => true,
             'data' => $query->latest('abandoned_at')->paginate((int) $request->input('per_page', 20)),
+        ]);
+    }
+
+    public function products(Request $request): JsonResponse
+    {
+        $tenantId = (int) $request->user()->tenant_id;
+        $query = EcommerceProduct::forTenant($tenantId)->with('integration:id,store_name,provider');
+
+        if ($request->filled('integration_id')) {
+            $query->where('integration_id', (int) $request->input('integration_id'));
+        }
+        if ($request->filled('provider')) {
+            $prov = (string) $request->input('provider');
+            $query->whereHas('integration', fn ($iq) => $iq->where('provider', $prov));
+        }
+        if ($request->filled('status')) {
+            $query->where('status', (string) $request->input('status'));
+        }
+        if ($request->filled('search')) {
+            $s = trim((string) $request->input('search'));
+            $query->where(function ($q) use ($s) {
+                $q->where('title', 'like', "%{$s}%")
+                    ->orWhere('handle', 'like', "%{$s}%")
+                    ->orWhere('external_product_id', 'like', "%{$s}%");
+            });
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => $query->latest('product_updated_at')->paginate((int) $request->input('per_page', 25)),
+        ]);
+    }
+
+    public function fulfillments(Request $request): JsonResponse
+    {
+        $tenantId = (int) $request->user()->tenant_id;
+        $query = EcommerceFulfillment::forTenant($tenantId)
+            ->with(['integration:id,store_name,provider', 'order:id,order_number']);
+
+        if ($request->filled('integration_id')) {
+            $query->where('integration_id', (int) $request->input('integration_id'));
+        }
+        if ($request->filled('provider')) {
+            $prov = (string) $request->input('provider');
+            $query->whereHas('integration', fn ($iq) => $iq->where('provider', $prov));
+        }
+        if ($request->filled('status')) {
+            $query->where('status', (string) $request->input('status'));
+        }
+        if ($request->filled('search')) {
+            $s = trim((string) $request->input('search'));
+            $query->where(function ($q) use ($s) {
+                $q->where('tracking_number', 'like', "%{$s}%")
+                    ->orWhere('shipping_company', 'like', "%{$s}%")
+                    ->orWhere('external_order_id', 'like', "%{$s}%");
+            });
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => $query->latest('fulfilled_at')->paginate((int) $request->input('per_page', 25)),
         ]);
     }
 

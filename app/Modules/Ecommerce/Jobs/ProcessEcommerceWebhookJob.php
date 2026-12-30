@@ -2,13 +2,18 @@
 
 namespace App\Modules\Ecommerce\Jobs;
 
+use App\Modules\Ecommerce\Models\EcommerceCustomer;
 use App\Modules\Ecommerce\Models\EcommerceIntegration;
+use App\Modules\Ecommerce\Models\EcommerceProduct;
 use App\Modules\Ecommerce\Models\EcommerceWebhookLog;
 use App\Modules\Ecommerce\Services\AbandonedCartSyncService;
 use App\Modules\Ecommerce\Services\CustomerSyncService;
 use App\Modules\Ecommerce\Services\EcommerceProviderManager;
 use App\Modules\Ecommerce\Services\OrderSyncService;
 use App\Modules\Ecommerce\Services\PaymentSyncService;
+use App\Modules\Ecommerce\Services\Shopify\ShopifyFulfillmentService;
+use App\Modules\Ecommerce\Services\Shopify\ShopifyNormalizer;
+use App\Modules\Ecommerce\Services\Shopify\ShopifyProductService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -30,7 +35,10 @@ class ProcessEcommerceWebhookJob implements ShouldQueue
         CustomerSyncService $customerSync,
         OrderSyncService $orderSync,
         PaymentSyncService $paymentSync,
-        AbandonedCartSyncService $cartSync
+        AbandonedCartSyncService $cartSync,
+        ShopifyProductService $shopifyProducts,
+        ShopifyFulfillmentService $shopifyFulfillments,
+        ShopifyNormalizer $shopifyNormalizer
     ): void {
         $log = EcommerceWebhookLog::find($this->webhookLogId);
         if (!$log || !$log->signature_valid || $log->processing_status === EcommerceWebhookLog::STATUS_PROCESSED) {
@@ -76,15 +84,45 @@ class ProcessEcommerceWebhookJob implements ShouldQueue
                 if (!empty($normalizedPayment['external_payment_id'])) {
                     $paymentSync->upsertNormalized($integration, $normalizedPayment);
                 }
-            } elseif (str_starts_with($event, 'order.')) {
+            } elseif (str_starts_with($event, 'order.') || str_starts_with($event, 'orders/') || $event === 'refunds/create') {
                 $normalized = $driver->normalizeOrder($data);
                 if (!empty($normalized['external_order_id'])) {
                     $orderSync->upsertNormalized($integration, $normalized);
                 }
-            } elseif (str_starts_with($event, 'customer.')) {
+                if ($event === 'orders/paid' || $event === 'refunds/create') {
+                    $normalizedPayment = $driver->normalizePayment($data);
+                    if (!empty($normalizedPayment['external_payment_id'])) {
+                        $paymentSync->upsertNormalized($integration, $normalizedPayment);
+                    }
+                }
+            } elseif ($event === 'customers/delete') {
+                $extId = (string) ($data['id'] ?? '');
+                if ($extId !== '') {
+                    EcommerceCustomer::where('integration_id', $integration->id)
+                        ->where('external_customer_id', $extId)
+                        ->delete();
+                }
+            } elseif (str_starts_with($event, 'customer.') || str_starts_with($event, 'customers/')) {
                 $normalized = $driver->normalizeCustomer($data);
                 if (!empty($normalized['external_customer_id'])) {
                     $customerSync->upsertNormalized($integration, $normalized);
+                }
+            } elseif ($event === 'products/delete') {
+                $extId = (string) ($data['id'] ?? '');
+                if ($extId !== '') {
+                    EcommerceProduct::where('integration_id', $integration->id)
+                        ->where('external_product_id', $extId)
+                        ->delete();
+                }
+            } elseif (str_starts_with($event, 'products/')) {
+                $normalized = $shopifyNormalizer->normalizeProduct($data);
+                if (!empty($normalized['external_product_id'])) {
+                    $shopifyProducts->upsertNormalized($integration, $normalized);
+                }
+            } elseif (str_starts_with($event, 'fulfillments/')) {
+                $normalized = $shopifyNormalizer->normalizeFulfillment($data);
+                if (!empty($normalized['external_fulfillment_id'])) {
+                    $shopifyFulfillments->upsertNormalized($integration, $normalized);
                 }
             } elseif (str_starts_with($event, 'transaction.') || str_starts_with($event, 'payment.')) {
                 if ($event === 'payment.failed' && empty($data['status']) && empty($data['payment_status'])) {
@@ -99,7 +137,11 @@ class ProcessEcommerceWebhookJob implements ShouldQueue
                 if (!empty($normalized['external_cart_id'])) {
                     $cartSync->upsertNormalized($integration, $normalized);
                 }
-            } elseif ($event === 'app.uninstalled') {
+            } elseif ($event === 'app/scopes_update') {
+                if (!empty($data['current']) && is_array($data['current'])) {
+                    $integration->update(['scopes' => $data['current']]);
+                }
+            } elseif ($event === 'app.uninstalled' || $event === 'app/uninstalled') {
                 $integration->update([
                     'access_token' => null,
                     'refresh_token' => null,

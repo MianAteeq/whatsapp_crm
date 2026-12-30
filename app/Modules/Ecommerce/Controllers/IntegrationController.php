@@ -116,9 +116,11 @@ class IntegrationController extends Controller
         $integration = EcommerceIntegration::forTenant($tenantId)->findOrFail($id);
 
         try {
-            $webhookPath = $integration->provider === 'zid'
-                ? '/api/v1/ecommerce/webhooks/zid'
-                : '/api/webhooks/ecommerce/' . $integration->provider;
+            $webhookPath = match ($integration->provider) {
+                'zid' => '/api/v1/ecommerce/webhooks/zid',
+                'shopify' => '/api/v1/ecommerce/webhooks/shopify',
+                default => '/api/webhooks/ecommerce/' . $integration->provider,
+            };
             $webhookUrl = url($webhookPath);
             $result = $this->providers->driver($integration->provider)->registerWebhooks($integration, $webhookUrl);
 

@@ -26,9 +26,11 @@ class EcommerceIntegration extends Model
         'authorization_token',
         'token_expires_at',
         'scopes',
+        'api_version',
         'connection_status',
         'last_synced_at',
         'settings',
+        'webhook_health',
         'webhook_username',
         'webhook_password',
     ];
@@ -49,6 +51,7 @@ class EcommerceIntegration extends Model
         'scopes' => 'array',
         'last_synced_at' => 'datetime',
         'settings' => 'array',
+        'webhook_health' => 'array',
     ];
 
     public const STATUS_CONNECTED = 'connected';

@@ -7,6 +7,8 @@ use App\Modules\Ecommerce\Services\AbandonedCartSyncService;
 use App\Modules\Ecommerce\Services\CustomerSyncService;
 use App\Modules\Ecommerce\Services\OrderSyncService;
 use App\Modules\Ecommerce\Services\PaymentSyncService;
+use App\Modules\Ecommerce\Services\Shopify\ShopifyFulfillmentService;
+use App\Modules\Ecommerce\Services\Shopify\ShopifyProductService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -37,7 +39,9 @@ class SyncEcommerceIntegrationJob implements ShouldQueue, ShouldBeUnique
         CustomerSyncService $customerSync,
         OrderSyncService $orderSync,
         PaymentSyncService $paymentSync,
-        AbandonedCartSyncService $cartSync
+        AbandonedCartSyncService $cartSync,
+        ShopifyProductService $shopifyProducts,
+        ShopifyFulfillmentService $shopifyFulfillments
     ): void {
         $integration = EcommerceIntegration::find($this->integrationId);
         if (!$integration || $integration->connection_status !== EcommerceIntegration::STATUS_CONNECTED) {
@@ -55,6 +59,12 @@ class SyncEcommerceIntegrationJob implements ShouldQueue, ShouldBeUnique
         }
         if (in_array($this->entityType, ['all', 'abandoned_carts'], true)) {
             $cartSync->syncAll($integration, $this->syncType);
+        }
+        if ($integration->provider === 'shopify' && in_array($this->entityType, ['all', 'products'], true)) {
+            $shopifyProducts->sync($integration);
+        }
+        if ($integration->provider === 'shopify' && in_array($this->entityType, ['all', 'fulfillments'], true)) {
+            $shopifyFulfillments->syncFromOrders($integration);
         }
 
         $integration->update(['last_synced_at' => now()]);

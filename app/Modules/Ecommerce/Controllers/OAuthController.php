@@ -5,6 +5,8 @@ namespace App\Modules\Ecommerce\Controllers;
 use App\Http\Controllers\Controller;
 use App\Modules\Ecommerce\Jobs\SyncEcommerceIntegrationJob;
 use App\Modules\Ecommerce\Services\SallaOAuthService;
+use App\Modules\Ecommerce\Services\Shopify\ShopifyOAuthService;
+use App\Modules\Ecommerce\Services\Shopify\ShopifySyncService;
 use App\Modules\Ecommerce\Services\Zid\ZidOAuthService;
 use App\Modules\Ecommerce\Services\Zid\ZidSyncService;
 use Illuminate\Http\JsonResponse;
@@ -18,7 +20,9 @@ class OAuthController extends Controller
     public function __construct(
         protected SallaOAuthService $sallaOAuth,
         protected ZidOAuthService $zidOAuth,
-        protected ZidSyncService $zidSync
+        protected ZidSyncService $zidSync,
+        protected ShopifyOAuthService $shopifyOAuth,
+        protected ShopifySyncService $shopifySync
     ) {}
 
     /**
@@ -44,7 +48,7 @@ class OAuthController extends Controller
     public function connect(Request $request, string $provider): JsonResponse
     {
         $key = strtolower($provider);
-        if (!in_array($key, ['salla', 'zid'], true)) {
+        if (!in_array($key, ['salla', 'zid', 'shopify'], true)) {
             return response()->json(['success' => false, 'message' => 'Unsupported e-commerce provider.'], 422);
         }
 
@@ -52,9 +56,11 @@ class OAuthController extends Controller
             $tenantId = (int) $request->user()->tenant_id;
             $userId = (int) $request->user()->id;
 
-            $url = $key === 'zid'
-                ? $this->zidOAuth->createAuthorizationUrl($tenantId, $userId)
-                : $this->sallaOAuth->createAuthorizationUrl($tenantId, $userId);
+            $url = match ($key) {
+                'zid' => $this->zidOAuth->createAuthorizationUrl($tenantId, $userId),
+                'shopify' => $this->shopifyOAuth->createAuthorizationUrl($tenantId, $userId, (string) $request->input('shop', '')),
+                default => $this->sallaOAuth->createAuthorizationUrl($tenantId, $userId),
+            };
 
             return response()->json([
                 'success' => true,
@@ -70,7 +76,7 @@ class OAuthController extends Controller
         $key = strtolower($provider);
         $frontendUrl = rtrim((string) config("services.{$key}.frontend_url", config('services.salla.frontend_url', 'http://localhost:3000')), '/');
 
-        if (!in_array($key, ['salla', 'zid'], true)) {
+        if (!in_array($key, ['salla', 'zid', 'shopify'], true)) {
             return redirect("{$frontendUrl}/integrations/ecommerce/stores?error=" . urlencode('Unsupported provider'));
         }
 
@@ -104,6 +110,13 @@ class OAuthController extends Controller
                     $this->zidSync->setupWebhooks($integration, url('/api/v1/ecommerce/webhooks/zid'));
                 } catch (Throwable) {
                     // Non-fatal during OAuth callback; merchant can re-register from Settings
+                }
+            } elseif ($key === 'shopify') {
+                $integration = $this->shopifyOAuth->handleCallback($request->query());
+                try {
+                    $this->shopifySync->setupWebhooks($integration, url('/api/v1/ecommerce/webhooks/shopify'));
+                } catch (Throwable) {
+                    // Non-fatal during OAuth callback
                 }
             } else {
                 $integration = $this->sallaOAuth->handleCallback($code, $state);

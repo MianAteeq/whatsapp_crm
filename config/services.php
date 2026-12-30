@@ -126,4 +126,14 @@ return [
         'frontend_url' => env('FRONTEND_URL', 'http://localhost:3000'),
     ],
 
+    'shopify' => [
+        'client_id' => env('SHOPIFY_CLIENT_ID'),
+        'client_secret' => env('SHOPIFY_CLIENT_SECRET'),
+        'redirect_uri' => env('SHOPIFY_REDIRECT_URI'),
+        'webhook_secret' => env('SHOPIFY_WEBHOOK_SECRET', env('SHOPIFY_CLIENT_SECRET')),
+        'api_version' => env('SHOPIFY_API_VERSION', '2025-01'),
+        'scopes' => env('SHOPIFY_OAUTH_SCOPES', 'read_customers,read_orders,read_products,read_fulfillments,read_inventory'),
+        'frontend_url' => env('FRONTEND_URL', 'http://localhost:3000'),
+    ],
+
 ];

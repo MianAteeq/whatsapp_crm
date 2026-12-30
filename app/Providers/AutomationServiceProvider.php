@@ -64,8 +64,10 @@ class AutomationServiceProvider extends ServiceProvider
                 'tag_added', 'tag_removed', 'tag_changed', 'review_received', 'incoming_webhook', 
                 'stale_opportunity', 'staff_reply', 'tracked_link_clicked',
                 'ecommerce.order.created', 'ecommerce.order.updated', 'ecommerce.order.paid',
-                'ecommerce.order.cancelled', 'ecommerce.order.fulfilled',
+                'ecommerce.order.cancelled', 'ecommerce.order.fulfilled', 'ecommerce.order.refunded',
                 'ecommerce.payment.pending', 'ecommerce.payment.completed', 'ecommerce.payment.refunded', 'ecommerce.payment.failed',
+                'ecommerce.product.created', 'ecommerce.product.updated',
+                'ecommerce.fulfillment.created', 'ecommerce.fulfillment.updated',
                 'ecommerce.cart.abandoned', 'ecommerce.cart.recovered',
                 'ecommerce.customer.created', 'ecommerce.customer.updated',
             ] as $type) {

@@ -6,6 +6,7 @@ use App\Modules\Ecommerce\Controllers\DataController;
 use App\Modules\Ecommerce\Controllers\IntegrationController;
 use App\Modules\Ecommerce\Controllers\OAuthController;
 use App\Modules\Ecommerce\Webhooks\SallaWebhookController;
+use App\Modules\Ecommerce\Webhooks\ShopifyWebhookController;
 use App\Modules\Ecommerce\Webhooks\ZidWebhookController;
 use Illuminate\Support\Facades\Route;
 
@@ -44,6 +45,8 @@ $registerEcommerceRoutes = function (string $prefix) {
             Route::get('/customers/{id}', [DataController::class, 'customerShow']);
             Route::get('/orders', [DataController::class, 'orders']);
             Route::get('/orders/{id}', [DataController::class, 'orderShow']);
+            Route::get('/products', [DataController::class, 'products']);
+            Route::get('/fulfillments', [DataController::class, 'fulfillments']);
             Route::get('/payments', [DataController::class, 'payments']);
             Route::get('/abandoned-carts', [DataController::class, 'abandonedCarts']);
             Route::post('/abandoned-carts/{id}/recover', [DataController::class, 'triggerCartRecovery'])
@@ -59,12 +62,16 @@ $registerEcommerceRoutes = function (string $prefix) {
     });
 };
 
-// Public Salla & Zid Webhooks
+// Public Salla, Zid & Shopify Webhooks
 Route::post('/api/webhooks/ecommerce/salla', [SallaWebhookController::class, 'handle'])
     ->middleware(['api', 'throttle:120,1']);
 Route::post('/api/v1/ecommerce/webhooks/zid', [ZidWebhookController::class, 'handle'])
     ->middleware(['api', 'throttle:120,1']);
 Route::post('/api/webhooks/ecommerce/zid', [ZidWebhookController::class, 'handle'])
+    ->middleware(['api', 'throttle:120,1']);
+Route::post('/api/v1/ecommerce/webhooks/shopify', [ShopifyWebhookController::class, 'handle'])
+    ->middleware(['api', 'throttle:120,1']);
+Route::post('/api/webhooks/ecommerce/shopify', [ShopifyWebhookController::class, 'handle'])
     ->middleware(['api', 'throttle:120,1']);
 
 // Support both /api/ecommerce/* (used by frontend apiClient) and /api/v1/ecommerce/*
