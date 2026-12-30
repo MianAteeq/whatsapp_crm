@@ -10,6 +10,7 @@ use App\Modules\Ecommerce\Services\Zid\ZidSyncService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 class OAuthController extends Controller
@@ -62,7 +63,18 @@ class OAuthController extends Controller
         $state = (string) $request->input('state', '');
 
         if ($code === '' || $state === '') {
-            return redirect("{$frontendUrl}/integrations/ecommerce/stores?error=" . urlencode('Missing authorization code or state.'));
+            Log::warning('[EcommerceOAuth] Callback missing required parameters', [
+                'provider' => $key,
+                'has_code' => $code !== '',
+                'has_state' => $state !== '',
+                'query_keys' => array_keys($request->query()),
+            ]);
+
+            $msg = $code === '' && $state === ''
+                ? 'Missing authorization code and state.'
+                : ($code === '' ? 'Missing authorization code.' : 'Missing OAuth state parameter.');
+
+            return redirect("{$frontendUrl}/integrations/ecommerce/stores?error=" . urlencode($msg));
         }
 
         try {
