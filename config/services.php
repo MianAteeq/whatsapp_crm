@@ -117,4 +117,13 @@ return [
         'frontend_url' => env('FRONTEND_URL', 'http://localhost:3000'),
     ],
 
+    'zid' => [
+        'client_id' => env('ZID_CLIENT_ID'),
+        'client_secret' => env('ZID_CLIENT_SECRET'),
+        'redirect_uri' => env('ZID_REDIRECT_URI'),
+        'oauth_url' => env('ZID_OAUTH_URL', 'https://oauth.zid.sa'),
+        'api_base_url' => env('ZID_API_BASE_URL', 'https://api.zid.sa'),
+        'frontend_url' => env('FRONTEND_URL', 'http://localhost:3000'),
+    ],
+
 ];

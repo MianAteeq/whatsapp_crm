@@ -6,6 +6,7 @@ use App\Modules\Ecommerce\Controllers\DataController;
 use App\Modules\Ecommerce\Controllers\IntegrationController;
 use App\Modules\Ecommerce\Controllers\OAuthController;
 use App\Modules\Ecommerce\Webhooks\SallaWebhookController;
+use App\Modules\Ecommerce\Webhooks\ZidWebhookController;
 use Illuminate\Support\Facades\Route;
 
 $registerEcommerceRoutes = function (string $prefix) {
@@ -31,6 +32,10 @@ $registerEcommerceRoutes = function (string $prefix) {
                 ->middleware('tenant.permission:settings.manage');
             Route::post('/integrations/{id}/webhooks/register', [IntegrationController::class, 'registerWebhooks'])
                 ->middleware('tenant.permission:settings.manage');
+            Route::get('/integrations/{id}/webhooks/health', [IntegrationController::class, 'webhookHealth'])
+                ->middleware('tenant.permission:settings.view');
+            Route::post('/integrations/{id}/webhooks/recover', [IntegrationController::class, 'recoverWebhooks'])
+                ->middleware('tenant.permission:settings.manage');
             Route::delete('/integrations/{id}', [IntegrationController::class, 'disconnect'])
                 ->middleware('tenant.permission:settings.manage');
 
@@ -53,8 +58,12 @@ $registerEcommerceRoutes = function (string $prefix) {
     });
 };
 
-// Public Salla Webhook (verified via X-Salla-Signature HMAC-SHA256)
+// Public Salla & Zid Webhooks
 Route::post('/api/webhooks/ecommerce/salla', [SallaWebhookController::class, 'handle'])
+    ->middleware(['api', 'throttle:120,1']);
+Route::post('/api/v1/ecommerce/webhooks/zid', [ZidWebhookController::class, 'handle'])
+    ->middleware(['api', 'throttle:120,1']);
+Route::post('/api/webhooks/ecommerce/zid', [ZidWebhookController::class, 'handle'])
     ->middleware(['api', 'throttle:120,1']);
 
 // Support both /api/ecommerce/* (used by frontend apiClient) and /api/v1/ecommerce/*

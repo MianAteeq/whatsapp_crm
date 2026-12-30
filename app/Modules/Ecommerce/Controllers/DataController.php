@@ -32,6 +32,10 @@ class DataController extends Controller
         if ($request->filled('integration_id')) {
             $query->where('integration_id', (int) $request->input('integration_id'));
         }
+        if ($request->filled('provider')) {
+            $prov = (string) $request->input('provider');
+            $query->whereHas('integration', fn($iq) => $iq->where('provider', $prov));
+        }
         if ($request->filled('search')) {
             $s = trim((string) $request->input('search'));
             $query->where(function ($q) use ($s) {
@@ -66,6 +70,10 @@ class DataController extends Controller
 
         if ($request->filled('integration_id')) {
             $query->where('integration_id', (int) $request->input('integration_id'));
+        }
+        if ($request->filled('provider')) {
+            $prov = (string) $request->input('provider');
+            $query->whereHas('integration', fn($iq) => $iq->where('provider', $prov));
         }
         if ($request->filled('order_status')) {
             $query->where('order_status', (string) $request->input('order_status'));
@@ -107,6 +115,10 @@ class DataController extends Controller
         if ($request->filled('integration_id')) {
             $query->where('integration_id', (int) $request->input('integration_id'));
         }
+        if ($request->filled('provider')) {
+            $prov = (string) $request->input('provider');
+            $query->whereHas('integration', fn($iq) => $iq->where('provider', $prov));
+        }
         if ($request->filled('payment_status')) {
             $query->where('payment_status', (string) $request->input('payment_status'));
         }
@@ -125,6 +137,10 @@ class DataController extends Controller
 
         if ($request->filled('integration_id')) {
             $query->where('integration_id', (int) $request->input('integration_id'));
+        }
+        if ($request->filled('provider')) {
+            $prov = (string) $request->input('provider');
+            $query->whereHas('integration', fn($iq) => $iq->where('provider', $prov));
         }
         if ($request->filled('cart_status')) {
             $query->where('cart_status', (string) $request->input('cart_status'));

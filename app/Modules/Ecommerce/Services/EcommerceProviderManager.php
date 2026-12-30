@@ -42,7 +42,7 @@ class EcommerceProviderManager
             [
                 'key' => 'zid',
                 'name' => 'Zid',
-                'description' => 'Zid e-commerce integration for Saudi retail stores.',
+                'description' => 'Connect your Zid store to synchronize customers, orders, payment statuses, and abandoned carts with WhatsApp automation.',
                 'capabilities' => $this->driver('zid')->getCapabilities(),
             ],
         ];

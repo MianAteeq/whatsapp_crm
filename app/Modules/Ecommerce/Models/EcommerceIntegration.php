@@ -23,21 +23,28 @@ class EcommerceIntegration extends Model
         'store_domain',
         'access_token',
         'refresh_token',
+        'authorization_token',
         'token_expires_at',
         'scopes',
         'connection_status',
         'last_synced_at',
         'settings',
+        'webhook_username',
+        'webhook_password',
     ];
 
     protected $hidden = [
         'access_token',
         'refresh_token',
+        'authorization_token',
+        'webhook_password',
     ];
 
     protected $casts = [
         'access_token' => 'encrypted',
         'refresh_token' => 'encrypted',
+        'authorization_token' => 'encrypted',
+        'webhook_password' => 'encrypted',
         'token_expires_at' => 'datetime',
         'scopes' => 'array',
         'last_synced_at' => 'datetime',

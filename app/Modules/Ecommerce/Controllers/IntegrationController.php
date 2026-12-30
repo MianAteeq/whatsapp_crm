@@ -12,6 +12,8 @@ use App\Modules\Ecommerce\Models\EcommerceSyncLog;
 use App\Modules\Ecommerce\Services\AddonEntitlementService;
 use App\Modules\Ecommerce\Services\EcommerceProviderManager;
 use App\Modules\Ecommerce\Services\SallaOAuthService;
+use App\Modules\Ecommerce\Services\Zid\ZidOAuthService;
+use App\Modules\Ecommerce\Services\Zid\ZidSyncService;
 use App\Services\PhaseOne\AuditService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -22,6 +24,8 @@ class IntegrationController extends Controller
     public function __construct(
         protected EcommerceProviderManager $providers,
         protected SallaOAuthService $oauth,
+        protected ZidOAuthService $zidOAuth,
+        protected ZidSyncService $zidSync,
         protected AddonEntitlementService $entitlements
     ) {}
 
@@ -112,7 +116,10 @@ class IntegrationController extends Controller
         $integration = EcommerceIntegration::forTenant($tenantId)->findOrFail($id);
 
         try {
-            $webhookUrl = url('/api/webhooks/ecommerce/' . $integration->provider);
+            $webhookPath = $integration->provider === 'zid'
+                ? '/api/v1/ecommerce/webhooks/zid'
+                : '/api/webhooks/ecommerce/' . $integration->provider;
+            $webhookUrl = url($webhookPath);
             $result = $this->providers->driver($integration->provider)->registerWebhooks($integration, $webhookUrl);
 
             $integration->update([
@@ -132,12 +139,49 @@ class IntegrationController extends Controller
         }
     }
 
+    public function webhookHealth(Request $request, int $id): JsonResponse
+    {
+        $tenantId = (int) $request->user()->tenant_id;
+        $integration = EcommerceIntegration::forTenant($tenantId)->findOrFail($id);
+
+        if ($integration->provider !== 'zid') {
+            return response()->json(['success' => true, 'data' => ['healthy' => true, 'broken_count' => 0, 'broken_webhooks' => []]]);
+        }
+
+        try {
+            return response()->json(['success' => true, 'data' => $this->zidSync->checkHealth($integration)]);
+        } catch (Throwable $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        }
+    }
+
+    public function recoverWebhooks(Request $request, int $id): JsonResponse
+    {
+        $tenantId = (int) $request->user()->tenant_id;
+        $integration = EcommerceIntegration::forTenant($tenantId)->findOrFail($id);
+
+        if ($integration->provider !== 'zid') {
+            return response()->json(['success' => false, 'message' => 'Webhook recovery is only applicable to Zid stores.'], 422);
+        }
+
+        try {
+            $result = $this->zidSync->recoverBroken($integration);
+            return response()->json(['success' => true, 'message' => 'Broken webhooks recovery triggered.', 'data' => $result]);
+        } catch (Throwable $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        }
+    }
+
     public function disconnect(Request $request, int $id): JsonResponse
     {
         $tenantId = (int) $request->user()->tenant_id;
         $integration = EcommerceIntegration::forTenant($tenantId)->findOrFail($id);
 
-        $this->oauth->disconnect($integration);
+        if ($integration->provider === 'zid') {
+            $this->zidOAuth->disconnect($integration);
+        } else {
+            $this->oauth->disconnect($integration);
+        }
         app(AuditService::class)->record($tenantId, 'ecommerce', 'disconnect', $integration, [], ['connection_status' => 'disconnected']);
 
         return response()->json([

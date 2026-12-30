@@ -65,9 +65,18 @@ class ProcessEcommerceWebhookJob implements ShouldQueue
 
         try {
             $driver = $providers->driver($integration->provider);
-            $data = $payload['data'] ?? [];
+            $data = $payload['data'] ?? $payload;
 
-            if (str_starts_with($event, 'order.')) {
+            if (str_starts_with($event, 'order.payment_status.') || $event === 'order.refund.create') {
+                $normalizedOrder = $driver->normalizeOrder($data);
+                if (!empty($normalizedOrder['external_order_id'])) {
+                    $orderSync->upsertNormalized($integration, $normalizedOrder);
+                }
+                $normalizedPayment = $driver->normalizePayment($data);
+                if (!empty($normalizedPayment['external_payment_id'])) {
+                    $paymentSync->upsertNormalized($integration, $normalizedPayment);
+                }
+            } elseif (str_starts_with($event, 'order.')) {
                 $normalized = $driver->normalizeOrder($data);
                 if (!empty($normalized['external_order_id'])) {
                     $orderSync->upsertNormalized($integration, $normalized);
@@ -78,6 +87,9 @@ class ProcessEcommerceWebhookJob implements ShouldQueue
                     $customerSync->upsertNormalized($integration, $normalized);
                 }
             } elseif (str_starts_with($event, 'transaction.') || str_starts_with($event, 'payment.')) {
+                if ($event === 'payment.failed' && empty($data['status']) && empty($data['payment_status'])) {
+                    $data['status'] = 'failed';
+                }
                 $normalized = $driver->normalizePayment($data);
                 if (!empty($normalized['external_payment_id'])) {
                     $paymentSync->upsertNormalized($integration, $normalized);

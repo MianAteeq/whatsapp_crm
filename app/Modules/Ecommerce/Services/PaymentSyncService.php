@@ -116,6 +116,7 @@ class PaymentSyncService
         $event = match ($payment->payment_status) {
             'completed', 'paid', 'captured', 'settled' => 'ecommerce.payment.completed',
             'refunded', 'partially_refunded' => 'ecommerce.payment.refunded',
+            'failed', 'declined' => 'ecommerce.payment.failed',
             default => 'ecommerce.payment.pending',
         };
 

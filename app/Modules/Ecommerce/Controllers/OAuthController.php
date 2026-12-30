@@ -5,6 +5,8 @@ namespace App\Modules\Ecommerce\Controllers;
 use App\Http\Controllers\Controller;
 use App\Modules\Ecommerce\Jobs\SyncEcommerceIntegrationJob;
 use App\Modules\Ecommerce\Services\SallaOAuthService;
+use App\Modules\Ecommerce\Services\Zid\ZidOAuthService;
+use App\Modules\Ecommerce\Services\Zid\ZidSyncService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -13,20 +15,25 @@ use Throwable;
 class OAuthController extends Controller
 {
     public function __construct(
-        protected SallaOAuthService $oauth
+        protected SallaOAuthService $sallaOAuth,
+        protected ZidOAuthService $zidOAuth,
+        protected ZidSyncService $zidSync
     ) {}
 
     public function connect(Request $request, string $provider): JsonResponse
     {
-        if (strtolower($provider) !== 'salla') {
-            return response()->json(['success' => false, 'message' => 'Only Salla OAuth is currently available.'], 422);
+        $key = strtolower($provider);
+        if (!in_array($key, ['salla', 'zid'], true)) {
+            return response()->json(['success' => false, 'message' => 'Unsupported e-commerce provider.'], 422);
         }
 
         try {
-            $url = $this->oauth->createAuthorizationUrl(
-                (int) $request->user()->tenant_id,
-                (int) $request->user()->id
-            );
+            $tenantId = (int) $request->user()->tenant_id;
+            $userId = (int) $request->user()->id;
+
+            $url = $key === 'zid'
+                ? $this->zidOAuth->createAuthorizationUrl($tenantId, $userId)
+                : $this->sallaOAuth->createAuthorizationUrl($tenantId, $userId);
 
             return response()->json([
                 'success' => true,
@@ -39,9 +46,10 @@ class OAuthController extends Controller
 
     public function callback(Request $request, string $provider): RedirectResponse
     {
-        $frontendUrl = rtrim((string) config('services.salla.frontend_url', 'http://localhost:3000'), '/');
+        $key = strtolower($provider);
+        $frontendUrl = rtrim((string) config("services.{$key}.frontend_url", config('services.salla.frontend_url', 'http://localhost:3000')), '/');
 
-        if (strtolower($provider) !== 'salla') {
+        if (!in_array($key, ['salla', 'zid'], true)) {
             return redirect("{$frontendUrl}/integrations/ecommerce/stores?error=" . urlencode('Unsupported provider'));
         }
 
@@ -58,10 +66,20 @@ class OAuthController extends Controller
         }
 
         try {
-            $integration = $this->oauth->handleCallback($code, $state);
+            if ($key === 'zid') {
+                $integration = $this->zidOAuth->handleCallback($code, $state);
+                try {
+                    $this->zidSync->setupWebhooks($integration, url('/api/v1/ecommerce/webhooks/zid'));
+                } catch (Throwable) {
+                    // Non-fatal during OAuth callback; merchant can re-register from Settings
+                }
+            } else {
+                $integration = $this->sallaOAuth->handleCallback($code, $state);
+            }
+
             SyncEcommerceIntegrationJob::dispatch($integration->id, 'all', 'initial');
 
-            return redirect("{$frontendUrl}/integrations/ecommerce/stores?connected=1&store_id=" . urlencode((string) $integration->id));
+            return redirect("{$frontendUrl}/integrations/ecommerce/stores?connected=1&provider={$key}&store_id=" . urlencode((string) $integration->id));
         } catch (Throwable $e) {
             return redirect("{$frontendUrl}/integrations/ecommerce/stores?error=" . urlencode($e->getMessage()));
         }
