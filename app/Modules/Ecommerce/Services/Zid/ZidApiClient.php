@@ -68,7 +68,10 @@ class ZidApiClient
             default => throw new RuntimeException("Unsupported HTTP method: {$method}"),
         };
 
-        if ($response->status() === 401 && $attempt === 1 && !empty($integration->refresh_token)) {
+        $isScopeError = $response->status() === 401
+            && str_contains(strtolower((string) $response->body()), 'scope');
+
+        if ($response->status() === 401 && !$isScopeError && $attempt === 1 && !empty($integration->refresh_token)) {
             $this->refreshIntegrationTokens($integration, true);
             return $this->request($integration, $method, $path, $params, $options, 2);
         }
@@ -80,11 +83,12 @@ class ZidApiClient
         }
 
         if (!$response->successful()) {
-            if ($response->status() === 401) {
+            if ($response->status() === 401 && !$isScopeError) {
                 $integration->update(['connection_status' => EcommerceIntegration::STATUS_EXPIRED]);
             }
 
-            $message = $response->json('message')
+            $message = $response->json('description')
+                ?? $response->json('message')
                 ?? $response->json('error_description')
                 ?? $response->json('error')
                 ?? "HTTP {$response->status()}";
@@ -134,7 +138,7 @@ class ZidApiClient
             throw new RuntimeException('Zid store tokens are missing or store is disconnected.');
         }
 
-        if ($integration->token_expires_at && $integration->token_expires_at->subMinutes(5)->isPast()) {
+        if ($integration->token_expires_at && $integration->token_expires_at->copy()->subMinutes(5)->isPast()) {
             $this->refreshIntegrationTokens($integration, false);
         }
     }
