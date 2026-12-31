@@ -7,6 +7,7 @@ $registerMenuRoutes = function (string $prefix) {
     Route::prefix($prefix)->middleware(['api', 'auth:sanctum'])->group(function () {
         Route::get('/', [InteractiveMenuController::class, 'index']);
         Route::post('/', [InteractiveMenuController::class, 'store']);
+        Route::post('/ai-generate', [InteractiveMenuController::class, 'generateWithAi']);
         Route::get('/analytics', [InteractiveMenuController::class, 'analytics']);
         Route::get('/categories', [InteractiveMenuController::class, 'categories']);
         Route::post('/categories', [InteractiveMenuController::class, 'storeCategory']);

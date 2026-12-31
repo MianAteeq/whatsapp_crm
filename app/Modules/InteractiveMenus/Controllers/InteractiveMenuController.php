@@ -9,6 +9,7 @@ use App\Modules\InteractiveMenus\Models\InteractiveMenuLog;
 use App\Modules\InteractiveMenus\Models\InteractiveMenuOption;
 use App\Modules\InteractiveMenus\Models\InteractiveMenuSection;
 use App\Modules\InteractiveMenus\Models\InteractiveMenuSession;
+use App\Modules\InteractiveMenus\Services\InteractiveMenuAiService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -184,6 +185,27 @@ class InteractiveMenuController extends Controller
         $menu->update(['status' => $status]);
 
         return response()->json(['success' => true, 'data' => $menu->fresh()]);
+    }
+
+    public function generateWithAi(Request $request, InteractiveMenuAiService $ai): JsonResponse
+    {
+        $validated = $request->validate([
+            'prompt' => 'required|string|min:5|max:2000',
+            'menu_type' => ['nullable', Rule::in([InteractiveMenu::TYPE_LIST, InteractiveMenu::TYPE_BUTTONS])],
+            'language' => ['nullable', Rule::in(['auto', 'en', 'ar'])],
+        ]);
+
+        try {
+            $menu = $ai->generateMenu(
+                (string) $validated['prompt'],
+                (string) ($validated['menu_type'] ?? 'list'),
+                (string) ($validated['language'] ?? 'auto')
+            );
+
+            return response()->json(['success' => true, 'data' => $menu]);
+        } catch (\Throwable $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        }
     }
 
     public function categories(Request $request): JsonResponse
