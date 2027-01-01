@@ -326,20 +326,28 @@ class InteractiveMenuController extends Controller
             'is_default' => 'nullable|boolean',
             'status' => ['nullable', Rule::in([InteractiveMenu::STATUS_DRAFT, InteractiveMenu::STATUS_ACTIVE, InteractiveMenu::STATUS_INACTIVE])],
             'settings' => 'nullable|array',
-            'sections' => 'nullable|array|max:10',
-            'sections.*.title' => 'required_with:sections|string|max:24',
-            'sections.*.options' => 'nullable|array|max:10',
-            'sections.*.options.*.option_id' => 'required|string|max:200',
-            'sections.*.options.*.title' => 'required|string|max:24',
-            'sections.*.options.*.description' => 'nullable|string|max:72',
-            'sections.*.options.*.action_type' => 'required|string|max:60',
-            'sections.*.options.*.action_configuration' => 'nullable|array',
-            'buttons' => 'nullable|array|max:3',
-            'buttons.*.option_id' => 'required|string|max:200',
-            'buttons.*.title' => 'required|string|max:20',
-            'buttons.*.action_type' => 'required|string|max:60',
-            'buttons.*.action_configuration' => 'nullable|array',
         ];
+
+        if ($menuType === InteractiveMenu::TYPE_LIST) {
+            $rules = array_merge($rules, [
+                'sections' => 'required|array|min:1|max:10',
+                'sections.*.title' => 'required|string|max:24',
+                'sections.*.options' => 'required|array|min:1|max:10',
+                'sections.*.options.*.option_id' => 'required|string|max:200',
+                'sections.*.options.*.title' => 'required|string|max:24',
+                'sections.*.options.*.description' => 'nullable|string|max:72',
+                'sections.*.options.*.action_type' => 'required|string|max:60',
+                'sections.*.options.*.action_configuration' => 'nullable|array',
+            ]);
+        } elseif ($menuType === InteractiveMenu::TYPE_BUTTONS) {
+            $rules = array_merge($rules, [
+                'buttons' => 'required|array|min:1|max:3',
+                'buttons.*.option_id' => 'required|string|max:200',
+                'buttons.*.title' => 'required|string|max:20',
+                'buttons.*.action_type' => 'required|string|max:60',
+                'buttons.*.action_configuration' => 'nullable|array',
+            ]);
+        }
 
         $validated = $request->validate($rules);
 
